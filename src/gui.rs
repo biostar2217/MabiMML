@@ -4081,7 +4081,7 @@ impl App {
         // 원곡 크기 흐름으로 정한 세기를 v값으로 (12-02 남븝님: 파트·구간마다 알아서)
         self.other.volume = VOLUME_LABELS[0].0.into();
         match self.audio_mode {
-            crate::audio::AudioMode::SongInst | crate::audio::AudioMode::ServerBand => {
+            crate::audio::AudioMode::SongInst | crate::audio::AudioMode::ServerBand | crate::audio::AudioMode::ServerOst | crate::audio::AudioMode::ServerRhythm => {
                 self.saved.ensemble = true;
                 self.saved.ensemble_by = ENSEMBLE_BY[1].into();
                 self.saved.drums = true;
@@ -4147,9 +4147,11 @@ impl App {
             ui.label(RichText::new("2. 채보 방식").font(theme::bold(13.0)).color(p.wine));
             use crate::audio::AudioMode as M;
             // 곡 종류부터 고르게 (이름 · 어디서 · 설명)
-            let rows: [(M, &str, &str); 6] = [
+            let rows: [(M, &str, &str); 8] = [
                 (M::Server, "노래 곡 · 고품질 (서버, 추천)", "멜로디·코드 악보를 깔끔하게 만들어요 · 6분까지"),
                 (M::ServerBand, "밴드 곡 · 고품질 합주 (서버 + 내 PC)", "멜로디·코드는 서버, 베이스·드럼은 내 PC에서 나눠 악기별 합주로 · 고품질 횟수에 같이 세요"),
+                (M::ServerOst, "OST · 고품질 합주 (서버 + 내 PC)", "보컬 없는 곡: 주선율을 악기 소리에서도 찾아 멜로디·반주·베이스 합주로 · 고품질 횟수에 같이 세요"),
+                (M::ServerRhythm, "리듬게임곡 · 고품질 합주 (서버 + 내 PC)", "빠른 곡: 박·마디에 단단히 맞추고 신스 리드도 멜로디로 · 고품질 횟수에 같이 세요"),
                 (M::Song, "노래 곡 · 한 사람 악보 (내 PC)", "보컬은 멜로디, 반주는 화음, 베이스 (한 사람 3파트)"),
                 (M::SongInst, "밴드 곡 · 악기별 합주 (내 PC)", "보컬·기타·피아노·베이스·드럼을 악기별 합주로 (확실히 들리는 악기만)"),
                 (M::Piano, "피아노 곡 (내 PC)", "피아노 전용 모델이라 가장 정확해요"),

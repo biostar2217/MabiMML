@@ -35,13 +35,27 @@ pub enum AudioMode {
     Server,
     /// 밴드 곡 고품질 합주: 멜로디·코드는 서버, 베이스·드럼은 내 PC(SCNet)에서 나눠 악기별 합주로
     ServerBand,
+    /// OST 고품질: 멜로디·코드는 서버, 서버 멜로디가 빈 곳은 내 PC 의 선율 악기(나머지·피아노 갈래)에서,
+    /// 반주는 원곡 반주 악기 채보음, 베이스·드럼은 내 PC
+    ServerOst,
+    /// 리듬게임곡 고품질: 밴드 곡 고품질 합주 + Beat This! 박·마디에 맞추기(절반 빠르기 고침) + 신스 리드도 멜로디로
+    ServerRhythm,
 }
 
 impl AudioMode {
-    pub const ALL: [AudioMode; 6] = [AudioMode::Piano, AudioMode::Song, AudioMode::SongInst, AudioMode::Server, AudioMode::ServerBand, AudioMode::General];
+    pub const ALL: [AudioMode; 8] = [
+        AudioMode::Piano,
+        AudioMode::Song,
+        AudioMode::SongInst,
+        AudioMode::Server,
+        AudioMode::ServerBand,
+        AudioMode::ServerOst,
+        AudioMode::ServerRhythm,
+        AudioMode::General,
+    ];
     /// 채보 서버를 쓰는 방식 (하루 횟수에 셈)
     pub fn uses_server(self) -> bool {
-        matches!(self, AudioMode::Server | AudioMode::ServerBand)
+        matches!(self, AudioMode::Server | AudioMode::ServerBand | AudioMode::ServerOst | AudioMode::ServerRhythm)
     }
     pub fn label(self) -> &'static str {
         match self {
@@ -51,6 +65,8 @@ impl AudioMode {
             AudioMode::SongInst => "노래·밴드: 원곡 악기 유지",
             AudioMode::Server => "고품질 (서버)",
             AudioMode::ServerBand => "밴드 곡 고품질 합주 (서버 + 내 PC)",
+            AudioMode::ServerOst => "OST 고품질 (서버 + 내 PC)",
+            AudioMode::ServerRhythm => "리듬게임곡 고품질 (서버 + 내 PC)",
         }
     }
     pub fn key(self) -> &'static str {
@@ -61,6 +77,8 @@ impl AudioMode {
             AudioMode::SongInst => "song-inst",
             AudioMode::Server => "server",
             AudioMode::ServerBand => "server-band",
+            AudioMode::ServerOst => "server-ost",
+            AudioMode::ServerRhythm => "server-rhythm",
         }
     }
     pub fn from_key(s: &str) -> AudioMode {
@@ -70,6 +88,8 @@ impl AudioMode {
             "song-inst" => AudioMode::SongInst,
             "server" => AudioMode::Server,
             "server-band" => AudioMode::ServerBand,
+            "server-ost" => AudioMode::ServerOst,
+            "server-rhythm" => AudioMode::ServerRhythm,
             _ => AudioMode::Piano,
         }
     }
@@ -154,7 +174,7 @@ fn need_files(mode: AudioMode) -> Vec<&'static str> {
         AudioMode::General => v.push("basic_pitch.onnx"),
         AudioMode::Song => v.extend(["scnet.int8.onnx", "basic_pitch.onnx", "crepe_tiny.onnx"]),
         AudioMode::SongInst => v.extend(["htdemucs_6s_core.onnx", "basic_pitch.onnx", "crepe_tiny.onnx"]),
-        AudioMode::ServerBand => v.extend(["htdemucs_6s_core.onnx", "basic_pitch.onnx"]),
+        AudioMode::ServerBand | AudioMode::ServerOst | AudioMode::ServerRhythm => v.extend(["htdemucs_6s_core.onnx", "basic_pitch.onnx"]),
         AudioMode::Server => return vec![],
     }
     v
@@ -226,7 +246,8 @@ fn download_one(agent: &ureq::Agent, dir: &Path, name: &str, prog: Option<&Arc<P
 /// 보조 파일(박 찾기)은 못 받아도 건너뛴다
 pub fn ensure_files(mode: AudioMode, prog: Option<&Arc<Progress>>, log: Log) -> Result<(), String> {
     let req: Vec<&str> = missing_files(mode);
-    let opt: Vec<&str> = if mode.uses_server() { vec![] } else { OPTIONAL_FILES.iter().copied().filter(|n| find_file(n).is_none()).collect() };
+    // 박 찾기 모델: 내 PC 방식과 OST·리듬게임곡 고품질만 (노래 곡·밴드 곡 고품질은 서버 박을 씀)
+    let opt: Vec<&str> = if matches!(mode, AudioMode::Server | AudioMode::ServerBand) { vec![] } else { OPTIONAL_FILES.iter().copied().filter(|n| find_file(n).is_none()).collect() };
     if req.is_empty() && opt.is_empty() {
         return Ok(());
     }
@@ -279,10 +300,10 @@ pub fn missing_files(mode: AudioMode) -> Vec<&'static str> {
         AudioMode::Piano => "piano.onnx",
         AudioMode::General => "basic_pitch.onnx",
         AudioMode::Song => "scnet.int8.onnx",
-        AudioMode::SongInst | AudioMode::ServerBand => "htdemucs_6s_core.onnx",
+        AudioMode::SongInst | AudioMode::ServerBand | AudioMode::ServerOst | AudioMode::ServerRhythm => "htdemucs_6s_core.onnx",
         AudioMode::Server => unreachable!(),
     });
-    if matches!(mode, AudioMode::Song | AudioMode::SongInst | AudioMode::ServerBand) {
+    if matches!(mode, AudioMode::Song | AudioMode::SongInst | AudioMode::ServerBand | AudioMode::ServerOst | AudioMode::ServerRhythm) {
         need.push("basic_pitch.onnx");
     }
     need.extend(need_files(mode));
@@ -1244,7 +1265,7 @@ pub fn transcribe_parts(path: &str, mode: AudioMode, prog: Option<&Arc<Progress>
             AudioMode::General => 0.03,
             AudioMode::Song => 1.0,
             AudioMode::SongInst => 0.7,
-            AudioMode::Server | AudioMode::ServerBand => 1.0,
+            AudioMode::Server | AudioMode::ServerBand | AudioMode::ServerOst | AudioMode::ServerRhythm => 1.0,
         };
         p.stage(0, Some((secs * per_sec).max(1.0)), "");
     }
@@ -1276,7 +1297,7 @@ pub fn transcribe_parts(path: &str, mode: AudioMode, prog: Option<&Arc<Progress>
         }
         AudioMode::Song => song_parts(lr, sr, false, prog, log),
         AudioMode::SongInst => song_parts(lr, sr, true, prog, log),
-        AudioMode::Server | AudioMode::ServerBand => Err("고품질(서버) 방식은 서버에서 채보합니다".to_string()),
+        AudioMode::Server | AudioMode::ServerBand | AudioMode::ServerOst | AudioMode::ServerRhythm => Err("고품질(서버) 방식은 서버에서 채보합니다".to_string()),
     }?;
     envs.push(("all", all_env));
     Ok((parts, drums, beats, chroma, envs))
@@ -1521,6 +1542,7 @@ fn song_parts(lr: [Vec<f32>; 2], sr: u32, keep_instruments: bool, prog: Option<&
 
 /// 밴드 곡 고품질 합주의 내 PC 몫: 6갈래로 소리를 나눠 베이스 음·드럼 타격을 찾고,
 /// 반주가 기타·피아노·그 밖(현악·신스) 중 무엇이 큰지 본다 (멜로디·코드는 서버).
+#[derive(Clone)]
 pub struct BandBacking {
     pub bass: Vec<ANote>,
     pub hits: Vec<(f64, f64, u8)>,
@@ -1538,18 +1560,58 @@ pub fn band_backing(path: &str, prog: Option<&Arc<Progress>>, log: Log) -> Resul
             l(m);
         }
     };
-    let (lr, sr) = decode_file(path)?;
     say("베이스·드럼·반주 악기 나누는 중 (내 PC)");
+    let (stems, six) = separate_file(path, prog)?;
+    backing_from_stems(&stems, six, prog, log)
+}
+
+/// 음원 파일 → 나눈 소리 (44.1 kHz 모노 f32). 6갈래(드럼·베이스·그 밖·보컬·기타·피아노)가 있으면 그것, 없으면 SCNet 4갈래.
+/// 시험용: 환경 변수 MABIMML_STEMS_CACHE=폴더 이면 곡 이름별로 저장해 두고 다음부터는 다시 나누지 않는다
+pub fn separate_file(path: &str, prog: Option<&Arc<Progress>>) -> Result<(Vec<Vec<f32>>, bool), String> {
+    let six = find_file("htdemucs_6s_core.onnx").is_some();
+    let cache = std::env::var_os("MABIMML_STEMS_CACHE").map(|d| {
+        let stem = Path::new(path).file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+        (PathBuf::from(d), format!("{}.{}", stem, if six { "6s" } else { "4s" }))
+    });
+    if let Some((d, name)) = &cache {
+        let n = if six { 6 } else { 4 };
+        let got: Vec<Vec<f32>> = (0..n)
+            .filter_map(|k| std::fs::read(d.join(format!("{}.{}.f32", name, k))).ok())
+            .map(|b| b.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect())
+            .collect();
+        if got.len() == n && got.iter().all(|s| s.len() == got[0].len() && !s.is_empty()) {
+            return Ok((got, six));
+        }
+    }
+    let (lr, sr) = decode_file(path)?;
     let st: [Vec<f32>; 2] = [resample(&lr[0], sr, crate::audio_sep::SR), resample(&lr[1], sr, crate::audio_sep::SR)];
     drop(lr);
-    // 6갈래(드럼·베이스·그 밖·보컬·기타·피아노)가 있으면 반주 악기까지, 없으면 SCNet 4갈래
-    let six = find_file("htdemucs_6s_core.onnx").is_some();
     let stems = if six {
         let mut sess = open_session("htdemucs_6s_core.onnx")?;
         crate::audio_sep::separate(&mut sess, st, prog)?
     } else {
         let mut sess = open_session("scnet.int8.onnx")?;
         crate::audio_sep::separate_scnet(&mut sess, st, prog)?
+    };
+    if stems.len() < 4 {
+        return Err("소리를 나누지 못했습니다".into());
+    }
+    if let Some((d, name)) = &cache {
+        let _ = std::fs::create_dir_all(d);
+        for (k, s) in stems.iter().enumerate() {
+            let b: Vec<u8> = s.iter().flat_map(|v| v.to_le_bytes()).collect();
+            let _ = std::fs::write(d.join(format!("{}.{}.f32", name, k)), b);
+        }
+    }
+    Ok((stems, six))
+}
+
+/// 나눈 소리 → 밴드 반주 정보 (베이스 음·드럼 타격·소리 비율·크기 흐름)
+pub fn backing_from_stems(stems: &[Vec<f32>], six: bool, prog: Option<&Arc<Progress>>, log: Log) -> Result<BandBacking, String> {
+    let say = |m: &str| {
+        if let Some(l) = log {
+            l(m);
+        }
     };
     if stems.len() < 4 {
         return Err("소리를 나누지 못했습니다".into());
@@ -1575,6 +1637,145 @@ pub fn band_backing(path: &str, prog: Option<&Arc<Progress>>, log: Log) -> Resul
     let rest: Vec<f32> = (0..stems[0].len()).map(|i| stems.iter().enumerate().filter(|(k, _)| *k >= 2 && *k != 3).map(|(_, s)| s[i]).sum()).collect();
     let envs: Envs = vec![("drums", Env::of(&stems[0], sr)), ("bass", Env::of(&stems[1], sr)), ("vocal", Env::of(&stems[3], sr)), ("accomp", Env::of(&rest, sr))];
     Ok(BandBacking { bass, hits, bass_share: share(1), drum_share: share(0), accomp, envs })
+}
+
+/// OST·리듬게임곡 고품질의 내 PC 몫: 밴드 반주 정보 + 선율 악기 소리(보컬·그 밖·기타·피아노)의 다성 채보 + 박
+pub struct StemLocal {
+    pub band: BandBacking,
+    /// 선율 악기 소리를 Basic Pitch 로 채보한 음 (원음 시각, 세기 = 소리 크기)
+    pub poly: Vec<ANote>,
+    /// 선율 악기 소리의 크기 흐름
+    pub poly_env: Env,
+    /// Beat This! 박·마디 첫 박 (모델이 있을 때)
+    pub beats: Option<Beats>,
+    /// 원곡 전체의 타격 시점 (빠르기 절반 판단용)
+    pub onsets: Vec<(f64, f64)>,
+}
+
+pub fn stem_local(path: &str, want_beats: bool, prog: Option<&Arc<Progress>>, log: Log) -> Result<StemLocal, String> {
+    let say = |m: &str| {
+        if let Some(l) = log {
+            l(m);
+        }
+    };
+    say("소리 나누는 중 (내 PC: 선율·베이스·드럼)");
+    let (stems, six) = separate_file(path, prog)?;
+    let band = backing_from_stems(&stems, six, prog, log)?;
+    let sr = crate::audio_sep::SR;
+    let len = stems[0].len();
+    // 선율 악기: 드럼·베이스를 뺀 전부 (보컬 갈래에 독주 악기가 들어가는 일이 많아 함께)
+    let mel: Vec<f32> = (0..len).map(|i| stems.iter().enumerate().filter(|(k, _)| *k >= 2).map(|(_, s)| s[i]).sum()).collect();
+    if let Some(p) = prog {
+        p.check().map_err(|_| "취소했습니다".to_string())?;
+    }
+    let params = BpParams { min_note_ms: 90.0, min_hz: Some(70.0), ..BpParams::default() };
+    let out = bp_infer_with(&resample(&mel, sr, BP_SR), prog, false)?;
+    let poly = bp_notes(&out, &params);
+    let poly_env = Env::of(&mel, sr);
+    let mix: Vec<f32> = (0..len).map(|i| stems.iter().map(|s| s[i]).sum()).collect();
+    drop(stems);
+    let mix22 = resample(&mix, sr, 22050);
+    let onsets = drum_onsets(&mix22, 22050);
+    let beats = if want_beats && find_file("beat_this_small.onnx").is_some() && find_file("mel_spectrogram.onnx").is_some() {
+        match beat_track(&mix22) {
+            Ok(b) => Some(b),
+            Err(e) => {
+                say(&format!("박 찾기 모델은 건너뜀: {}", e));
+                None
+            }
+        }
+    } else {
+        None
+    };
+    say(&format!("내 PC: 선율 악기 음 {}개{}", poly.len(), beats.as_ref().map(|b| format!(", 박 {}개", b.beats.len())).unwrap_or_default()));
+    Ok(StemLocal { band, poly, poly_env, beats, onsets })
+}
+
+/// 여러 악기가 겹친 채보 음에서 가장 두드러진 선율 한 줄 (연속성 있는 skyline).
+/// 50ms 칸마다 울리는 음 가운데 하나(또는 쉼)를 고르는 비터비: 소리가 크고 높을수록 점수, 음을 바꾸면 벌점(크게 뛸수록 더).
+pub fn lead_line(poly: &[ANote], min_pitch: u8) -> Vec<ANote> {
+    const HOP: f64 = 0.05;
+    let notes: Vec<&ANote> = poly.iter().filter(|n| n.pitch >= min_pitch && n.end - n.start >= 0.08).collect();
+    if notes.is_empty() {
+        return vec![];
+    }
+    let end = notes.iter().map(|n| n.end).fold(0.0f64, f64::max);
+    let nf = (end / HOP).ceil() as usize + 1;
+    // 칸마다 후보 음 (notes 번호)
+    let mut cand: Vec<Vec<usize>> = vec![Vec::new(); nf];
+    for (i, n) in notes.iter().enumerate() {
+        let a = (n.start / HOP).round() as usize;
+        let b = ((n.end / HOP).round() as usize).min(nf);
+        for c in cand.iter_mut().take(b).skip(a) {
+            c.push(i);
+        }
+    }
+    let vmax = notes.iter().map(|n| n.vel).max().unwrap_or(1).max(1) as f64;
+    let sal = |i: usize| -> f64 {
+        let n = notes[i];
+        0.7 * (n.vel as f64 / vmax) + 0.3 * ((n.pitch as f64 - 48.0) / 36.0).clamp(0.0, 1.0)
+    };
+    const REST: f64 = 0.35;
+    // 상태: 0 = 쉼, k+1 = cand[f][k]
+    let mut score: Vec<f64> = vec![0.0];
+    let mut prev_ids: Vec<usize> = vec![usize::MAX];
+    let mut back: Vec<Vec<usize>> = Vec::with_capacity(nf);
+    for c in cand.iter() {
+        let mut ids = vec![usize::MAX];
+        ids.extend(c.iter().copied());
+        let mut ns = vec![f64::NEG_INFINITY; ids.len()];
+        let mut nb = vec![0usize; ids.len()];
+        for (j, &id) in ids.iter().enumerate() {
+            let gain = if id == usize::MAX { REST } else { sal(id) };
+            for (k, &pid) in prev_ids.iter().enumerate() {
+                let cost = if pid == id {
+                    0.0
+                } else if pid == usize::MAX || id == usize::MAX {
+                    0.15
+                } else {
+                    // 다른 음으로: 이어지는 음(앞 음이 끝나며 바로 다음)은 싸게, 크게 뛰면 비싸게
+                    let jump = (notes[pid].pitch as f64 - notes[id].pitch as f64).abs();
+                    0.1 + 0.015 * jump.min(24.0)
+                };
+                let v = score[k] + gain - cost;
+                if v > ns[j] {
+                    ns[j] = v;
+                    nb[j] = k;
+                }
+            }
+        }
+        back.push(nb);
+        score = ns;
+        prev_ids = ids;
+    }
+    // 거꾸로 따라가며 고른 음
+    let mut path = vec![usize::MAX; nf];
+    let mut k = (0..score.len()).max_by(|a, b| score[*a].total_cmp(&score[*b])).unwrap_or(0);
+    for f in (0..nf).rev() {
+        let ids_f: Vec<usize> = std::iter::once(usize::MAX).chain(cand[f].iter().copied()).collect();
+        path[f] = ids_f[k];
+        k = back[f][k];
+    }
+    // 같은 음이 이어진 칸 → 음 하나 (원래 음의 시작·끝으로 다듬음)
+    let mut out: Vec<ANote> = Vec::new();
+    let mut f = 0;
+    while f < nf {
+        let id = path[f];
+        let mut g = f + 1;
+        while g < nf && path[g] == id {
+            g += 1;
+        }
+        if id != usize::MAX {
+            let n = notes[id];
+            let s = (f as f64 * HOP).max(n.start);
+            let e = (g as f64 * HOP).min(n.end).max(s);
+            if e - s >= 0.08 {
+                out.push(ANote { start: s, end: e, pitch: n.pitch, vel: n.vel });
+            }
+        }
+        f = g;
+    }
+    out
 }
 // ---------------------------------------------------------------- 보컬 멜로디 (CREPE)
 
@@ -2097,4 +2298,17 @@ mod tests {
         assert!(b[4]);
         assert_eq!(b.iter().filter(|v| **v).count(), 1);
     }
+    #[test]
+    fn lead_line_follows_loud_line() {
+        let n = |s: f64, e: f64, p: u8, v: u8| ANote { start: s, end: e, pitch: p, vel: v };
+        // 큰 선율(72→74→76)과 작은 반주(60) 가 겹침 → 선율만 한 줄로
+        let poly = vec![n(0.0, 1.0, 72, 100), n(1.0, 2.0, 74, 100), n(2.0, 3.0, 76, 100), n(0.0, 3.0, 60, 40), n(3.0, 4.0, 60, 40)];
+        let l = lead_line(&poly, 55);
+        assert_eq!(l.iter().filter(|x| x.start < 3.0 - 1e-9).map(|x| x.pitch).collect::<Vec<_>>(), vec![72, 74, 76]);
+        for w in l.windows(2) {
+            assert!(w[0].end <= w[1].start + 1e-9);
+        }
+        assert!(lead_line(&[], 55).is_empty());
+    }
+
 }

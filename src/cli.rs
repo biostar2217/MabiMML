@@ -210,7 +210,7 @@ fn parse(argv: &[String]) -> Result<Option<Args>, String> {
             "--audiveris" => a.audiveris = Some(val(&mut i)?),
             "--re-ocr" => a.re_ocr = true,
             "--audio-ai" => a.audio_ai = true,
-            "--audio-mode" => a.audio_mode = crate::audio::AudioMode::from_key(&choice(val(&mut i)?, &["piano", "general", "song", "song-inst", "server", "server-band"], "--audio-mode")?),
+            "--audio-mode" => a.audio_mode = crate::audio::AudioMode::from_key(&choice(val(&mut i)?, &["piano", "general", "song", "song-inst", "server", "server-band", "server-ost", "server-rhythm"], "--audio-mode")?),
             "--list" => a.list = true,
             "-r" | "--rank" => a.rank = val(&mut i)?,
             "--with-song" => a.with_song = true,
@@ -295,7 +295,7 @@ pub fn main(argv: &[String]) -> i32 {
         if !a.volume_set {
             a.volume = "dynamic".into();
         }
-        if matches!(a.audio_mode, crate::audio::AudioMode::SongInst | crate::audio::AudioMode::ServerBand) {
+        if matches!(a.audio_mode, crate::audio::AudioMode::SongInst | crate::audio::AudioMode::ServerBand | crate::audio::AudioMode::ServerOst | crate::audio::AudioMode::ServerRhythm) {
             a.by_instrument = true;
             a.drums = true;
         }

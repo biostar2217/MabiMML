@@ -207,8 +207,14 @@ pub fn load_song(path: &str, o: &LoadOpts) -> Res<Song> {
         return Ok(song);
     }
     // 밴드 곡 고품질 합주: 서버(멜로디·코드) + 내 PC(베이스·드럼). 같은 소리를 써야 박이 맞으므로 링크는 먼저 받아 그 파일을 서버에도 보낸다
-    if o.audio_mode == crate::audio::AudioMode::ServerBand && crate::audio::is_audio_ext(&omr::ext_of(path)) {
-        let smf = crate::audio_server::transcribe_band(path, o.progress.as_ref(), o.log).map_err(|e| {
+    // OST·리듬게임곡 고품질도 같은 방식 (서버 + 내 PC)
+    if matches!(o.audio_mode, crate::audio::AudioMode::ServerBand | crate::audio::AudioMode::ServerOst | crate::audio::AudioMode::ServerRhythm) && crate::audio::is_audio_ext(&omr::ext_of(path)) {
+        let run = match o.audio_mode {
+            crate::audio::AudioMode::ServerOst => crate::audio_server::transcribe_ost,
+            crate::audio::AudioMode::ServerRhythm => crate::audio_server::transcribe_rhythm,
+            _ => crate::audio_server::transcribe_band,
+        };
+        let smf = run(path, o.progress.as_ref(), o.log).map_err(|e| {
             if o.progress.as_ref().is_some_and(|p| p.is_cancelled()) { ConvError::Cancelled } else { ConvError::Msg(e) }
         })?;
         let mut song = crate::midi_io::read_midi_bytes(&smf, o.pedal, o.expression)?;

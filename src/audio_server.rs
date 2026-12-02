@@ -383,28 +383,45 @@ impl Grid {
     }
 }
 
-/// 서버 결과 → (트랙들, 박 격자). 결과 MIDI 의 음을 16분음표 칸에 맞춘다. 8600 시험의 ss2_to_grid.py 와 같은 방식.
-pub fn result_to_parts(res: &Value) -> Result<(Vec<Part>, Grid), String> {
-    let grid = Grid::from_result(res)?;
+/// 서버 결과의 멜로디·코드 음 (원음 시각, 격자에 맞추기 전). 멜로디는 한 옥타브 내려 원래 높이로
+pub fn result_raw(res: &Value) -> Result<(Vec<ANote>, Vec<ANote>), String> {
     let mid = b64_decode(res.get("transcription_mid_b64").and_then(|v| v.as_str()).ok_or("채보 결과에 MIDI가 없습니다")?)?;
     let song = crate::midi_io::read_midi_bytes(&mid, false, false).map_err(|e| format!("채보 결과 MIDI를 읽지 못했습니다: {}", e))?;
     let ms = crate::midi_io::unit_to_ms(&song.tempos);
-    let q = grid.q();
-    let mut melody = Part { name: "Melody".into(), program: 73, ..Default::default() };
-    let mut chords = Part { name: "Chords".into(), program: 0, ..Default::default() };
+    let (mut melody, mut chords) = (Vec::new(), Vec::new());
     for tr in &song.tracks {
         let is_chord = tr.name.to_lowercase().starts_with("chord");
         for n in &tr.notes {
-            let s = grid.snap(ms(n.start) / 1000.0);
-            let e = grid.snap(ms(n.end) / 1000.0).max(s + q);
-            let a = ANote { start: s, end: e, pitch: n.pitch.clamp(0, 127) as u8, vel: (n.vel as i64).clamp(1, 127) as u8 };
-            if is_chord { chords.notes.push(a) } else { melody.notes.push(a) }
+            let a = ANote { start: ms(n.start) / 1000.0, end: ms(n.end) / 1000.0, pitch: n.pitch.clamp(0, 127) as u8, vel: (n.vel as i64).clamp(1, 127) as u8 };
+            if is_chord {
+                chords.push(a)
+            } else {
+                // 서버 멜로디는 원래 노래보다 한 옥타브 높게 나온다 (Blueming C4→C5 등, 8600 시험에서도 +12) → 한 옥타브 내려 원래 높이로
+                melody.push(ANote { pitch: a.pitch.saturating_sub(12).max(24), ..a })
+            }
         }
     }
-    // 서버 멜로디는 원래 노래보다 한 옥타브 높게 나온다 (Blueming C4→C5 등, 8600 시험에서도 +12) → 한 옥타브 내려 원래 높이로
-    for n in melody.notes.iter_mut() {
-        n.pitch = n.pitch.saturating_sub(12).max(24);
-    }
+    Ok((melody, chords))
+}
+
+/// 원음 시각의 음 → 결과 MIDI 의 16분 칸에 맞춘 음 (적어도 한 칸)
+pub fn snap_notes(grid: &Grid, notes: &[ANote]) -> Vec<ANote> {
+    let q = grid.q();
+    notes
+        .iter()
+        .map(|n| {
+            let s = grid.snap(n.start);
+            ANote { start: s, end: grid.snap(n.end).max(s + q), ..*n }
+        })
+        .collect()
+}
+
+/// 서버 결과 → (트랙들, 박 격자). 결과 MIDI 의 음을 16분음표 칸에 맞춘다. 8600 시험의 ss2_to_grid.py 와 같은 방식.
+pub fn result_to_parts(res: &Value) -> Result<(Vec<Part>, Grid), String> {
+    let grid = Grid::from_result(res)?;
+    let (mel_raw, chords_raw) = result_raw(res)?;
+    let mut melody = Part { name: "Melody".into(), program: 73, notes: snap_notes(&grid, &mel_raw), ..Default::default() };
+    let mut chords = Part { name: "Chords".into(), program: 0, notes: snap_notes(&grid, &chords_raw), ..Default::default() };
     melody.notes.sort_by(|a, b| a.start.total_cmp(&b.start).then(b.pitch.cmp(&a.pitch)));
     chords.notes.sort_by(|a, b| a.start.total_cmp(&b.start).then(a.pitch.cmp(&b.pitch)));
     if melody.notes.is_empty() && chords.notes.is_empty() {
@@ -523,6 +540,27 @@ fn submit_and_wait(path_or_url: &str, prog: Option<&Arc<Progress>>, log: Log, ba
     read_json(call_retry(|| ag.get(&format!("{}/api/v1/jobs/{}/result", base, id)).call(), prog, true))
 }
 
+/// 서버 결과 받기. 시험용: 환경 변수 MABIMML_SS2_CACHE=폴더 이면 곡 이름.json 으로 저장해 두고 다음부터는
+/// 서버에 다시 보내지 않고 저장본을 쓴다 (대기열은 실제 사용자와 같이 쓰므로 시험 때 곡당 한 번만 보내려고)
+fn server_result(path_or_url: &str, prog: Option<&Arc<Progress>>, log: Log, backing: bool) -> Result<Value, String> {
+    let cache = std::env::var_os("MABIMML_SS2_CACHE").filter(|_| !crate::audio_yt::is_link(path_or_url));
+    let Some(dir) = cache else {
+        return submit_and_wait(path_or_url, prog, log, backing);
+    };
+    let stem = std::path::Path::new(path_or_url).file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+    let f = std::path::Path::new(&dir).join(format!("{}.json", stem));
+    if let Some(v) = std::fs::read_to_string(&f).ok().and_then(|s| serde_json::from_str::<Value>(&s).ok()) {
+        if let Some(l) = log {
+            l("시험용: 저장해 둔 서버 결과를 씀");
+        }
+        return Ok(v);
+    }
+    let v = submit_and_wait(path_or_url, prog, log, backing)?;
+    let _ = std::fs::create_dir_all(&dir);
+    let _ = std::fs::write(&f, serde_json::to_string(&v).unwrap_or_default());
+    Ok(v)
+}
+
 /// 서버 코드(블록 화음)로 한 사람 악보의 반주를 만든다: 화음은 박마다 코드 음을 차례로 짚는 분산 화음,
 /// 베이스는 2박마다 근음·5음. 길게 누르기만 하던 코드보다 소리가 풍성하고 글자 수는 많이 늘지 않게.
 fn accompany(chords: &[ANote], grid: &Grid) -> (Part, Part) {
@@ -583,9 +621,23 @@ fn accompany(chords: &[ANote], grid: &Grid) -> (Part, Part) {
     (harmony, bass)
 }
 
+/// 시험용: 환경 변수 MABIMML_AUDIO_TIMEMAP=파일 이면 결과 MIDI 시각 → 원음 시각 표를 적는다 (원곡과 겹쳐 듣기용)
+fn dump_timemap(grid: &Grid, parts: &[Part]) {
+    let Some(f) = std::env::var_os("MABIMML_AUDIO_TIMEMAP") else { return };
+    let end = parts.iter().flat_map(|p| p.notes.iter().map(|n| n.end)).fold(0.0f64, f64::max) + 2.0;
+    let mut s = String::new();
+    let mut t = 0.0;
+    while t <= end {
+        s.push_str(&format!("{:.3} {:.4}
+", t, grid.to_time(t)));
+        t += 0.05;
+    }
+    let _ = std::fs::write(f, s);
+}
+
 /// 링크나 음원 파일을 서버에 보내 결과 MIDI(SMF) 를 받는다 (멜로디·코드, 한 사람 악보용)
 pub fn transcribe(path_or_url: &str, prog: Option<&Arc<Progress>>, log: Log) -> Result<Vec<u8>, String> {
-    let res = submit_and_wait(path_or_url, prog, log, false)?;
+    let res = server_result(path_or_url, prog, log, false)?;
     let (mut parts, grid) = result_to_parts(&res)?;
     // 블록 코드 대신 분산 화음 + 베이스 (위 성부부터 멜로디 → 화음1 → 화음2 로 배정됨)
     if parts.len() >= 2 && !parts[1].notes.is_empty() {
@@ -609,7 +661,12 @@ pub fn transcribe(path_or_url: &str, prog: Option<&Arc<Progress>>, log: Log) -> 
     if let Some(l) = log {
         l(&format!("고품질 채보 결과 받음 (음 {}개, 빠르기 {})", n, grid.bpm));
     }
-    Ok(crate::audio::parts_to_smf(&parts, grid.bpm, grid.beats_per_bar))
+    dump_timemap(&grid, &parts);
+    let smf = crate::audio::parts_to_smf(&parts, grid.bpm, grid.beats_per_bar);
+    if let Some(p) = std::env::var_os("MABIMML_AUDIO_DUMP") {
+        let _ = std::fs::write(p, &smf);
+    }
+    Ok(smf)
 }
 
 /// 코드는 길게 이어지면 악기 소리가 사라지므로 마디마다 다시 친다
@@ -839,27 +896,20 @@ fn drum_groove(grid: &Grid, hits: &[(f64, f64, u8)], simple: bool) -> (Vec<ANote
 
 
 
-/// 밴드 곡 고품질 합주: 서버(멜로디·코드)와 내 PC(베이스·드럼 나누기)를 동시에 돌려 악기별 트랙으로 합친다.
-/// path 는 내 PC 의 음원 파일 (링크는 부르는 쪽에서 먼저 받아 둔다). 서버에는 같은 파일을 보내 박이 맞게.
-pub fn transcribe_band(path: &str, prog: Option<&Arc<Progress>>, log: Log) -> Result<Vec<u8>, String> {
-    use crate::audio::AudioMode;
-    let say = |m: &str| {
-        if let Some(l) = log {
-            l(m);
-        }
-    };
-    check_length(path)?;
-    crate::audio::ensure_files(AudioMode::ServerBand, prog, log)?;
-    let miss = crate::audio::missing_files(AudioMode::ServerBand);
-    if !miss.is_empty() {
-        return Err(format!("베이스·드럼 나누기에 필요한 파일이 없습니다: {}", miss.join(", ")));
-    }
-    // 내 PC 몫은 따로 진행 표시를 두고(화면에는 서버 대기 상황을 보여 줌), 취소는 넘겨준다
+/// 서버에 보내는 동안 내 PC 분석(local)을 같이 돌린다. 내 PC 몫은 따로 진행 표시를 두고(화면에는 서버 대기 상황), 취소는 넘겨준다
+fn with_local<T: Send>(
+    path: &str,
+    prog: Option<&Arc<Progress>>,
+    log: Log,
+    backing: bool,
+    busy: &str,
+    local: impl FnOnce(&str, Option<&Arc<Progress>>, Log) -> Result<T, String> + Send,
+) -> (Result<Value, String>, Result<T, String>) {
     let local_prog = Progress::new(&["베이스·드럼"], None);
-    let (server, local) = std::thread::scope(|s| {
+    std::thread::scope(|s| {
         let lp = local_prog.clone();
-        let h = s.spawn(move || crate::audio::band_backing(path, Some(&lp), log));
-        let server = submit_and_wait(path, prog, log, true);
+        let h = s.spawn(move || local(path, Some(&lp), log));
+        let server = server_result(path, prog, log, backing);
         if server.is_err() {
             local_prog.cancel();
         }
@@ -868,19 +918,32 @@ pub fn transcribe_band(path: &str, prog: Option<&Arc<Progress>>, log: Log) -> Re
                 local_prog.cancel();
             }
             if let Some(p) = prog {
-                p.set(Some(0.99), Some("베이스·드럼 나누는 중 (내 PC)"));
+                p.set(Some(0.99), Some(busy));
             }
             std::thread::sleep(Duration::from_millis(200));
         }
         let local = h.join().unwrap_or_else(|_| Err("내 PC에서 베이스·드럼을 나누다 멈췄습니다".into()));
         (server, local)
-    });
-    let res = server?;
-    let (parts, grid) = result_to_parts(&res)?;
-    // 서버가 베이스·드럼까지 채보해 줬으면(더 정확한 분리·채보) 그걸 쓰고, 크기 흐름은 서버 값 → 내 PC 값 순
-    let local = match parse_backing(&res) {
+    })
+}
+
+/// 내 PC 소리 나누기에 필요한 파일 받기·확인
+fn prepare_local(mode: crate::audio::AudioMode, prog: Option<&Arc<Progress>>, log: Log) -> Result<(), String> {
+    crate::audio::ensure_files(mode, prog, log)?;
+    let miss = crate::audio::missing_files(mode);
+    if !miss.is_empty() {
+        return Err(format!("베이스·드럼 나누기에 필요한 파일이 없습니다: {}", miss.join(", ")));
+    }
+    Ok(())
+}
+
+/// 서버가 베이스·드럼까지 채보해 줬으면(더 정확한 분리·채보) 그걸 쓰고, 크기 흐름은 서버 값 → 내 PC 값 순
+fn merge_backing(res: &Value, local: Result<crate::audio::BandBacking, String>, log: Log) -> Result<crate::audio::BandBacking, String> {
+    match parse_backing(res) {
         Some((bass, hits, envs, shares)) => {
-            say(&format!("서버가 베이스 {}음·드럼 {}타를 채보해 줌 (내 PC 결과 대신 씀)", bass.len(), hits.len()));
+            if let Some(l) = log {
+                l(&format!("서버가 베이스 {}음·드럼 {}타를 채보해 줌 (내 PC 결과 대신 씀)", bass.len(), hits.len()));
+            }
             let (accomp, local_envs) = match &local {
                 Ok(b) => (b.accomp, b.envs.clone()),
                 Err(_) => ((0.0, 0.0, 0.0), Vec::new()),
@@ -889,43 +952,55 @@ pub fn transcribe_band(path: &str, prog: Option<&Arc<Progress>>, log: Log) -> Re
                 Some((b, d, a)) => (b, d, if a.0 + a.1 + a.2 > 0.0 { a } else { accomp }),
                 None => (if bass.is_empty() { 0.0 } else { 1.0 }, if hits.is_empty() { 0.0 } else { 1.0 }, accomp),
             };
-            Ok(crate::audio::BandBacking {
-                bass_share,
-                drum_share,
-                bass,
-                hits,
-                accomp,
-                envs: envs.unwrap_or(local_envs),
-            })
+            Ok(crate::audio::BandBacking { bass_share, drum_share, bass, hits, accomp, envs: envs.unwrap_or(local_envs) })
         }
         None => local,
+    }
+}
+
+/// 반주 악기 이름: 원곡 반주에서 가장 큰 소리로 (기타 → 류트, 피아노 → 피아노, 그 밖(현악·신스) → 바이올린)
+fn accomp_name(local: &Result<crate::audio::BandBacking, String>) -> String {
+    match local {
+        Ok(b) if b.accomp.0 >= b.accomp.1 && b.accomp.0 >= b.accomp.2 && b.accomp.0 >= 0.03 => "Guitar (chords)".into(),
+        Ok(b) if b.accomp.2 > b.accomp.1 && b.accomp.2 >= 0.05 => "Strings (chords)".into(),
+        _ => "Piano (chords)".into(),
+    }
+}
+
+/// 멜로디·코드(격자에 맞춘 것)와 베이스·드럼으로 밴드 합주 트랙을 만든다 (밴드 곡 고품질 합주·리듬게임곡).
+/// envs: 크기 흐름을 따로 줄 때 (없으면 반주 정보의 것)
+fn band_tracks(
+    grid: &Grid,
+    mut melody: Part,
+    mut chords: Part,
+    local: Result<crate::audio::BandBacking, String>,
+    prog: Option<&Arc<Progress>>,
+    log: Log,
+    envs: Option<crate::audio::Envs>,
+) -> Result<Vec<Part>, String> {
+    let say = |m: &str| {
+        if let Some(l) = log {
+            l(m);
+        }
     };
-    let mut parts = parts.into_iter();
-    let mut melody = parts.next().unwrap_or_default();
-    let mut chords = parts.next().unwrap_or_default();
     // 이름은 합주의 악기 고르기(instrument_for_track)가 읽는다
     melody.name = "Vocal (flute)".into();
     let raw_chords = chords.notes.clone();
     chords.notes = top_three(restrike_at_bars(&chords.notes, grid.bar()), grid.q());
     // 원곡에 베이스가 있는데 내 PC 에서 못 찾았거나 작게 잡히면 서버 코드의 근음으로 베이스를 만든다
     let chord_bass = || {
-        let (_, b) = accompany(&raw_chords, &grid);
+        let (_, b) = accompany(&raw_chords, grid);
         b
     };
     let mut have_bass = false;
-    // 반주 악기는 원곡 반주에서 가장 큰 소리로 (기타 → 류트, 피아노 → 피아노, 그 밖(현악·신스) → 바이올린)
-    chords.name = match &local {
-        Ok(b) if b.accomp.0 >= b.accomp.1 && b.accomp.0 >= b.accomp.2 && b.accomp.0 >= 0.03 => "Guitar (chords)".into(),
-        Ok(b) if b.accomp.2 > b.accomp.1 && b.accomp.2 >= 0.05 => "Strings (chords)".into(),
-        _ => "Piano (chords)".into(),
-    };
+    chords.name = accomp_name(&local);
     say(&format!("반주 악기: {}", match chords.name.as_str() { "Guitar (chords)" => "류트(원곡 기타)", "Strings (chords)" => "바이올린(원곡 현악·신스)", _ => "피아노" }));
     let mut out = vec![melody, chords];
-    let band_envs = local.as_ref().ok().map(|b| b.envs.clone());
+    let band_envs = envs.or_else(|| local.as_ref().ok().map(|b| b.envs.clone()));
     match local {
         Ok(bk) => {
             let (bass_share, drum_share) = (bk.bass_share, bk.drum_share);
-            let (bass, drums, steady) = snap_backing(&grid, &bk.bass, &bk.hits);
+            let (bass, drums, steady) = snap_backing(grid, &bk.bass, &bk.hits);
             // 확실히 들리는 것만 (원곡 악기 유지와 같은 기준)
             if bass.len() >= 20 && bass_share >= 0.01 {
                 say(&format!("베이스: 음 {}개 (원곡 베이스, 크기 {:.0}%)", bass.len(), bass_share * 100.0));
@@ -937,7 +1012,7 @@ pub fn transcribe_band(path: &str, prog: Option<&Arc<Progress>>, log: Log) -> Re
             // 드럼은 확실하고(크기 5% 이상) 리듬이 고른(기본 리듬을 따르는 마디 35% 이상) 곡에만 넣는다
             let (drums, steady) = if drum_share >= 0.15 && steady < 0.35 {
                 say(&format!("드럼: 리듬이 어수선해(고른 마디 {:.0}%) 곡의 기본 리듬으로 단순하게", steady * 100.0));
-                (simple_drums(&grid, &bk.hits), 1.0)
+                (simple_drums(grid, &bk.hits), 1.0)
             } else {
                 (drums, steady)
             };
@@ -964,14 +1039,514 @@ pub fn transcribe_band(path: &str, prog: Option<&Arc<Progress>>, log: Log) -> Re
     if let Some(envs) = &band_envs {
         crate::audio::apply_levels(&mut out, envs, &|t| grid.to_time(t));
     }
+    Ok(out)
+}
+
+/// 트랙들 → SMF (시험용 시각표·MIDI 저장 포함)
+fn finish(out: &[Part], grid: &Grid, what: &str, log: Log) -> Vec<u8> {
     let n: usize = out.iter().map(|p| p.notes.len()).sum();
-    say(&format!("밴드 곡 고품질 합주: 트랙 {}개, 음 {}개, 빠르기 {}", out.len(), n, grid.bpm));
-    let smf = crate::audio::parts_to_smf(&out, grid.bpm, grid.beats_per_bar);
+    if let Some(l) = log {
+        l(&format!("{}: 트랙 {}개, 음 {}개, 빠르기 {}", what, out.len(), n, grid.bpm));
+    }
+    dump_timemap(grid, out);
+    let smf = crate::audio::parts_to_smf(out, grid.bpm, grid.beats_per_bar);
     if let Some(p) = std::env::var_os("MABIMML_AUDIO_DUMP") {
         let _ = std::fs::write(p, &smf);
     }
-    Ok(smf)
+    smf
 }
+
+/// 밴드 곡 고품질 합주: 서버(멜로디·코드)와 내 PC(베이스·드럼 나누기)를 동시에 돌려 악기별 트랙으로 합친다.
+/// path 는 내 PC 의 음원 파일 (링크는 부르는 쪽에서 먼저 받아 둔다). 서버에는 같은 파일을 보내 박이 맞게.
+pub fn transcribe_band(path: &str, prog: Option<&Arc<Progress>>, log: Log) -> Result<Vec<u8>, String> {
+    check_length(path)?;
+    prepare_local(crate::audio::AudioMode::ServerBand, prog, log)?;
+    let (server, local) = with_local(path, prog, log, true, "베이스·드럼 나누는 중 (내 PC)", crate::audio::band_backing);
+    let res = server?;
+    let (parts, grid) = result_to_parts(&res)?;
+    let local = merge_backing(&res, local, log);
+    let mut parts = parts.into_iter();
+    let melody = parts.next().unwrap_or_default();
+    let chords = parts.next().unwrap_or_default();
+    let out = band_tracks(&grid, melody, chords, local, prog, log, None)?;
+    Ok(finish(&out, &grid, "밴드 곡 고품질 합주", log))
+}
+
+// ---------------------------------------------------------------- OST·리듬게임곡 고품질
+
+/// 한 줄로: 같은 칸에서 시작하면 센 음, 앞 음은 다음 음 시작에서 끊음
+fn mono_line(mut notes: Vec<ANote>, q: f64) -> Vec<ANote> {
+    notes.sort_by(|a, b| a.start.total_cmp(&b.start).then(b.vel.cmp(&a.vel)));
+    let mut line: Vec<ANote> = Vec::with_capacity(notes.len());
+    for n in notes {
+        if let Some(last) = line.last_mut() {
+            if (n.start - last.start).abs() < q * 0.5 {
+                continue;
+            }
+            if last.end > n.start {
+                last.end = n.start;
+            }
+        }
+        line.push(n);
+    }
+    line
+}
+
+fn median(mut v: Vec<f64>) -> Option<f64> {
+    if v.is_empty() {
+        return None;
+    }
+    v.sort_by(|a, b| a.total_cmp(b));
+    Some(v[v.len() / 2])
+}
+
+/// [a, b) 안에서 음이 울리는 비율 (겹치는 음은 한 번만)
+fn coverage(notes: &[ANote], a: f64, b: f64) -> f64 {
+    let mut iv: Vec<(f64, f64)> = notes.iter().filter(|n| n.end > a && n.start < b).map(|n| (n.start.max(a), n.end.min(b))).collect();
+    iv.sort_by(|x, y| x.0.total_cmp(&y.0));
+    let (mut tot, mut cur) = (0.0, a);
+    for (s, e) in iv {
+        let s = s.max(cur);
+        if e > s {
+            tot += e - s;
+            cur = e;
+        }
+    }
+    tot / (b - a).max(1e-9)
+}
+
+/// 서버 멜로디가 비거나 듬성한 마디(소리는 나는데 멜로디가 1/4도 안 울림)를 내 PC 에서 찾은 선율 줄로 채운다.
+/// lead 는 격자에 맞춘 한 줄. 서버 멜로디와 옥타브가 다르면 서버 쪽 높이로 맞춘다. 돌려주는 것: (채운 마디 수, 전체 마디 수)
+fn fill_sparse(melody: &mut Vec<ANote>, lead: &[ANote], grid: &Grid, env: &crate::audio::Env) -> (usize, usize) {
+    if lead.is_empty() {
+        return (0, 0);
+    }
+    // 옥타브 맞추기: 같은 때 울리는 서버 음과의 차이
+    let mut diffs: Vec<f64> = Vec::new();
+    for l in lead {
+        if let Some(m) = melody.iter().find(|m| m.start <= l.start && m.end > l.start) {
+            diffs.push(l.pitch as f64 - m.pitch as f64);
+        }
+    }
+    let shift: i32 = if diffs.len() >= 8 {
+        let k = (median(diffs.clone()).unwrap_or(0.0) / 12.0).round() as i32;
+        let near = diffs.iter().filter(|d| (**d - 12.0 * k as f64).abs() <= 2.0).count();
+        if k != 0 && near * 10 >= diffs.len() * 4 { k } else { 0 }
+    } else if melody.len() >= 8 {
+        let ml = median(lead.iter().map(|n| n.pitch as f64).collect()).unwrap_or(0.0);
+        let mm = median(melody.iter().map(|n| n.pitch as f64).collect()).unwrap_or(0.0);
+        ((ml - mm) / 12.0).round() as i32
+    } else {
+        0
+    };
+    let lead: Vec<ANote> = lead.iter().map(|n| ANote { pitch: (n.pitch as i32 - 12 * shift).clamp(24, 108) as u8, ..*n }).collect();
+    let bar = grid.bar();
+    let end = melody.iter().chain(lead.iter()).map(|n| n.end).fold(0.0f64, f64::max);
+    let nbars = (end / bar).ceil() as usize;
+    let loud = env.loud().max(1e-9);
+    let mut replaced = 0;
+    let mut add: Vec<ANote> = Vec::new();
+    for b in 0..nbars {
+        let (a, e) = (b as f64 * bar, (b + 1) as f64 * bar);
+        let sc = coverage(melody, a, e);
+        let lc = coverage(&lead, a, e);
+        let energy = env.at(grid.to_time(a + bar * 0.5)) / loud;
+        if sc < 0.25 && lc >= 0.4 && energy >= 0.2 {
+            melody.retain(|n| n.start < a - 1e-9 || n.start >= e - 1e-9);
+            add.extend(lead.iter().filter(|n| n.start >= a - 1e-9 && n.start < e - 1e-9).copied());
+            replaced += 1;
+        }
+    }
+    melody.extend(add);
+    melody.sort_by(|a, b| a.start.total_cmp(&b.start).then(b.pitch.cmp(&a.pitch)));
+    // 채운 음이 다음 음과 겹치면 거기서 끊음
+    let q = grid.q();
+    for i in 0..melody.len() {
+        let st = melody[i].start;
+        if let Some(next) = melody[i + 1..].iter().find(|n| n.start > st + 1e-9).map(|n| n.start) {
+            if melody[i].end > next {
+                melody[i].end = next.max(st + q);
+            }
+        }
+    }
+    (replaced, nbars)
+}
+
+/// 멜로디가 반주에 묻히지 않게: 멜로디(첫 트랙) 평균 세기가 반주(둘째 트랙)보다 한 단계(8) 이상 크도록 비율로 올린다
+/// (곡 흐름의 크고 작음은 그대로). 12-03 시험: 보컬 없는 곡은 보컬 갈래가 비어 멜로디가 가장 작은 세기(51)로 나왔음
+fn lift_melody(out: &mut [Part]) {
+    let mean = |p: &Part| p.notes.iter().map(|n| n.vel as f64).sum::<f64>() / p.notes.len().max(1) as f64;
+    if out.len() < 2 || out[0].notes.is_empty() || out[1].notes.is_empty() {
+        return;
+    }
+    let (m, a) = (mean(&out[0]), mean(&out[1]));
+    let want = (a + 8.0).min(120.0);
+    if m >= want {
+        return;
+    }
+    let k = want / m.max(1.0);
+    for n in out[0].notes.iter_mut() {
+        n.vel = ((n.vel as f64) * k).round().clamp(1.0, 127.0) as u8;
+    }
+}
+
+/// OST 반주: 내 PC 에서 채보한 선율 악기 음 가운데 그때 코드에 맞는 음만, 멜로디와 같은 음이름이거나 멜로디보다 높은 음은 빼고,
+/// 한 번에 세 음까지. 원곡의 반주 리듬(아르페지오·화음 치기)을 살린다. 너무 적으면 None (코드로 만든 반주를 씀)
+fn ost_harmony(poly: &[ANote], melody: &[ANote], chords: &[ANote], grid: &Grid) -> Option<Vec<ANote>> {
+    let q = grid.q();
+    // 코드 구간 (시작, 끝, 음이름들)
+    let mut spans: Vec<(f64, f64, Vec<u8>)> = Vec::new();
+    let mut cs = chords.to_vec();
+    cs.sort_by(|a, b| a.start.total_cmp(&b.start));
+    let mut i = 0;
+    while i < cs.len() {
+        let mut j = i;
+        while j < cs.len() && (cs[j].start - cs[i].start).abs() < q * 0.5 {
+            j += 1;
+        }
+        let end = cs[i..j].iter().map(|n| n.end).fold(cs[i].start, f64::max);
+        spans.push((cs[i].start, end, cs[i..j].iter().map(|n| n.pitch % 12).collect()));
+        i = j;
+    }
+    let chord_at = |t: f64| spans.iter().find(|s| s.0 <= t + 1e-9 && s.1 > t + 1e-9).map(|s| &s.2);
+    let mut keep: Vec<ANote> = poly
+        .iter()
+        .filter(|n| (43..=84).contains(&n.pitch))
+        .filter(|n| {
+            let over = |m: &&ANote| m.start < n.end - 1e-9 && m.end > n.start + 1e-9;
+            !melody.iter().filter(over).any(|m| m.pitch % 12 == n.pitch % 12 || n.pitch + 2 > m.pitch)
+        })
+        .filter(|n| chord_at(n.start).is_none_or(|pcs| pcs.contains(&(n.pitch % 12))))
+        .copied()
+        .collect();
+    keep.sort_by(|a, b| a.start.total_cmp(&b.start).then(b.vel.cmp(&a.vel)));
+    // 같은 칸에서 시작하는 음은 센 것 세 개, 다음 칸 묶음이 시작하면 앞 음은 끊음 (마비노기 한 파트에 들게)
+    let mut groups: Vec<Vec<ANote>> = Vec::new();
+    for n in keep {
+        match groups.last_mut() {
+            Some(g) if (n.start - g[0].start).abs() < q * 0.5 => {
+                if g.len() < 3 && !g.iter().any(|x| x.pitch == n.pitch) {
+                    g.push(n);
+                }
+            }
+            _ => groups.push(vec![n]),
+        }
+    }
+    let mut out: Vec<ANote> = Vec::new();
+    for k in 0..groups.len() {
+        let next = groups.get(k + 1).map(|g| g[0].start);
+        for n in &groups[k] {
+            let mut n = *n;
+            if let Some(t) = next {
+                n.end = n.end.min(t);
+            }
+            if n.end - n.start >= q * 0.99 {
+                out.push(n);
+            }
+        }
+    }
+    if out.len() < 16 {
+        return None;
+    }
+    let mut out = restrike_at_bars(&out, grid.bar());
+    out.sort_by(|a, b| a.start.total_cmp(&b.start).then(a.pitch.cmp(&b.pitch)));
+    Some(out)
+}
+
+/// OST 고품질 (서버 + 내 PC): 멜로디·코드는 서버, 서버 멜로디가 빈 마디는 내 PC 의 선율 악기에서 가장 두드러진 줄로,
+/// 반주는 원곡 반주 악기의 채보 음(코드에 맞는 것), 베이스는 베이스 갈래, 드럼은 드럼 비중이 클 때만.
+pub fn transcribe_ost(path: &str, prog: Option<&Arc<Progress>>, log: Log) -> Result<Vec<u8>, String> {
+    let say = |m: &str| {
+        if let Some(l) = log {
+            l(m);
+        }
+    };
+    check_length(path)?;
+    prepare_local(crate::audio::AudioMode::ServerOst, prog, log)?;
+    let (server, local) = with_local(path, prog, log, false, "선율·베이스·드럼 나누는 중 (내 PC)", |p, lp, l| crate::audio::stem_local(p, true, lp, l));
+    let res = server?;
+    let sgrid = Grid::from_result(&res)?;
+    // 박이 고른 OST 는 Beat This! 박이 더 잘 맞으면 그것으로 (루바토 곡은 서버 박)
+    let grid = match &local {
+        Ok(l) => beat_grid(sgrid, l, 0.05, log),
+        Err(_) => sgrid,
+    };
+    let (mel_raw, chords_raw) = result_raw(&res)?;
+    let mut melody = snap_notes(&grid, &mel_raw);
+    let mut chords = snap_notes(&grid, &chords_raw);
+    chords.sort_by(|a, b| a.start.total_cmp(&b.start).then(a.pitch.cmp(&b.pitch)));
+    let local = match local {
+        Ok(l) => Some(l),
+        Err(e) => {
+            if prog.is_some_and(|p| p.is_cancelled()) {
+                return Err("취소했습니다".into());
+            }
+            say(&format!("내 PC 소리 나누기는 건너뜀: {} (서버 멜로디·코드로만)", e));
+            None
+        }
+    };
+    if let Some(l) = &local {
+        let lead = mono_line(snap_notes(&grid, &crate::audio::lead_line(&l.poly, 55)), grid.q());
+        // 시험용: 찾은 선율 줄을 따로 저장
+        if let Some(p) = std::env::var_os("MABIMML_LEAD_DUMP") {
+            let _ = std::fs::write(p, crate::audio::parts_to_smf(&[Part { name: "Lead".into(), notes: lead.clone(), ..Default::default() }], grid.bpm, grid.beats_per_bar));
+        }
+        let (n, of) = fill_sparse(&mut melody, &lead, &grid, &l.poly_env);
+        say(&format!("멜로디: 서버 멜로디가 빈 마디 {}/{}개를 원곡 선율 악기에서 찾은 줄로 채움", n, of));
+    }
+    if melody.is_empty() && chords.is_empty() {
+        return Err("채보 결과에 음이 없습니다".into());
+    }
+    let (chord_harm, chord_bass) = accompany(&chords, &grid);
+    let harm_notes = match &local {
+        Some(l) => match ost_harmony(&snap_notes(&grid, &l.poly), &melody, &chords, &grid) {
+            Some(h) => {
+                say(&format!("반주: 원곡 반주 악기에서 코드에 맞는 음 {}개", h.len()));
+                h
+            }
+            None => {
+                say("반주: 원곡 반주 음이 적어 코드로 만듦");
+                chord_harm.notes
+            }
+        },
+        None => chord_harm.notes,
+    };
+    let band: Result<crate::audio::BandBacking, String> = local.as_ref().map(|l| l.band.clone()).ok_or_else(String::new);
+    let mut out = vec![
+        Part { name: "Melody (flute)".into(), program: 73, notes: melody, ..Default::default() },
+        Part { name: accomp_name(&band), program: 0, notes: harm_notes, ..Default::default() },
+    ];
+    let mut have_bass = false;
+    if let Some(l) = &local {
+        let (bass, drums, steady) = snap_backing(&grid, &l.band.bass, &l.band.hits);
+        if bass.len() >= 20 && l.band.bass_share >= 0.01 {
+            say(&format!("베이스: 음 {}개 (원곡 베이스, 크기 {:.0}%)", bass.len(), l.band.bass_share * 100.0));
+            out.push(Part { name: "Bass".into(), program: 33, notes: bass, ..Default::default() });
+            have_bass = true;
+        }
+        // 관현악 타악기는 대개 어수선하므로 드럼이 크고(12% 이상) 리듬이 고를 때만
+        if drums.len() >= 16 && l.band.drum_share >= 0.12 && steady >= 0.5 {
+            say(&format!("드럼: 타격 {}개 (크기 {:.0}%, 고른 마디 {:.0}%)", drums.len(), l.band.drum_share * 100.0, steady * 100.0));
+            out.push(Part { name: "Drums".into(), program: 0, notes: drums, drum: true, ..Default::default() });
+        } else {
+            say(&format!("드럼: 뺌 (크기 {:.0}%, 고른 마디 {:.0}%)", l.band.drum_share * 100.0, steady * 100.0));
+        }
+    }
+    if !have_bass && !chord_bass.notes.is_empty() {
+        say("베이스: 원곡에서 뚜렷하지 않아 코드 근음으로 만듦");
+        out.push(chord_bass);
+    }
+    // 크기 흐름: 멜로디는 선율 악기 전체 소리로 (보컬 갈래는 OST 에서 거의 비어 있음)
+    if let Some(l) = &local {
+        let mut envs = l.band.envs.clone();
+        envs.retain(|(k, _)| *k != "vocal");
+        envs.push(("vocal", l.poly_env.clone()));
+        crate::audio::apply_levels(&mut out, &envs, &|t| grid.to_time(t));
+    }
+    lift_melody(&mut out);
+    Ok(finish(&out, &grid, "OST 고품질", log))
+}
+
+impl Grid {
+    /// 원곡 타격이 이 격자의 8분 칸에 얼마나 붙는지 (세기 가중 평균 합성 벡터 길이, 1 = 딱 맞음, 0 = 무관)
+    pub fn coherence(&self, on: &[(f64, f64)]) -> f64 {
+        let (mut s, mut c, mut w) = (0.0f64, 0.0f64, 0.0f64);
+        for &(t, v) in on {
+            let a = self.to_sb(t) / 2.0 * std::f64::consts::TAU;
+            s += v * a.sin();
+            c += v * a.cos();
+            w += v;
+        }
+        if w <= 0.0 { 0.0 } else { (s * s + c * c).sqrt() / w }
+    }
+
+    /// 서버가 빠르기를 절반으로 잡았을 때: 칸을 두 배로 (서버의 16분 칸이 실제 8분이었으므로)
+    pub fn doubled(&self) -> Grid {
+        let bar = self.beats_per_bar as f64 * SB_PER_Q;
+        let mut lead = (self.lead * 2.0).rem_euclid(bar);
+        if lead < 1.0 {
+            lead += bar;
+        }
+        Grid { pts: self.pts.iter().map(|p| (p.0, p.1 * 2.0)).collect(), bpm: (self.bpm * 2.0).min(300.0), lead, beats_per_bar: self.beats_per_bar }
+    }
+
+    /// Beat This! 박으로 만든 격자: 박마다 4칸, 빠진 박(또는 절반 빠르기로 잡힌 박 사이)은 period 간격으로 채운다.
+    /// 박 간격이 고르지 않으면 None
+    pub fn from_beats(beats: &[f64], downbeats: &[f64], period: f64) -> Option<Grid> {
+        if beats.len() < 16 || period <= 0.0 {
+            return None;
+        }
+        let mut pts = vec![(beats[0], 0.0)];
+        let mut devs = Vec::new();
+        let mut k = 0i64;
+        for w in beats.windows(2) {
+            let g = w[1] - w[0];
+            let n = (g / period).round().max(1.0) as i64;
+            devs.push((g / n as f64 / period - 1.0).abs());
+            for j in 1..=n {
+                pts.push((w[0] + g * j as f64 / n as f64, ((k + j) * SB_PER_Q as i64) as f64));
+            }
+            k += n;
+        }
+        if median(devs)? > 0.06 {
+            return None;
+        }
+        let (t0, t1) = (pts[0].0, pts[pts.len() - 1].0);
+        let beat = (t1 - t0) / (k as f64).max(1.0);
+        let bpm = (60.0 / beat).round().clamp(30.0, 300.0);
+        // 마디: 마디 첫 박 사이 박 수(3 또는 4), 첫 박들이 가장 많이 오는 자리를 마디선에
+        let sb_of = |d: f64| pts.iter().find(|p| (p.0 - d).abs() < 1e-6).map(|p| p.1);
+        let dsb: Vec<f64> = downbeats.iter().filter_map(|d| sb_of(*d)).collect();
+        let mut cnt = [0usize; 13];
+        for w in dsb.windows(2) {
+            let d = ((w[1] - w[0]) / SB_PER_Q).round() as usize;
+            if d < 13 {
+                cnt[d] += 1;
+            }
+        }
+        let beats_per_bar = if cnt[3] > cnt[4] { 3 } else { 4 };
+        let bar = beats_per_bar as f64 * SB_PER_Q;
+        let mut votes = vec![0usize; bar as usize];
+        for d in &dsb {
+            votes[d.rem_euclid(bar) as usize] += 1;
+        }
+        let lead = if dsb.len() >= 4 {
+            let r = (0..votes.len()).max_by_key(|i| votes[*i]).unwrap_or(0) as f64;
+            let l = bar - r;
+            if l < 1.0 { bar } else { l }
+        } else {
+            2.0 * SB_PER_Q
+        };
+        Some(Grid { pts, bpm, lead, beats_per_bar })
+    }
+}
+
+/// 리듬게임곡: 서버 박 격자가 절반 빠르기로 잡혔으면 두 배로 고치고(Beat This! 박 간격, 없으면 음 시작 밀도로 판단),
+/// Beat This! 박이 고르면 그 박·마디 첫 박에 맞춘 격자를 쓴다
+fn rhythm_grid(server: Grid, local: &crate::audio::StemLocal, log: Log) -> Grid {
+    let say = |m: &str| {
+        if let Some(l) = log {
+            l(m);
+        }
+    };
+    let sp = 60.0 / server.bpm;
+    let ibi = local.beats.as_ref().filter(|b| b.beats.len() >= 16).and_then(|b| median(b.beats.windows(2).map(|w| w[1] - w[0]).collect()));
+    let ratio = ibi.map(|i| sp / i);
+    // 음 시작이 박 사이(반 박 자리)에도 박 자리만큼 많으면 박이 실제로는 두 배 빠르다
+    let (mut on, mut half) = (0.0, 0.0);
+    for &(t, w) in &local.onsets {
+        let ph = (server.to_sb(t) / SB_PER_Q).rem_euclid(1.0);
+        if !(0.125..=0.875).contains(&ph) {
+            on += w;
+        } else if (ph - 0.5).abs() < 0.125 {
+            half += w;
+        }
+    }
+    let dense = if on > 0.0 { half / on } else { 0.0 };
+    let double = match ratio {
+        Some(r) if (1.8..=2.25).contains(&r) => true,
+        Some(r) if (0.9..=1.1).contains(&r) => server.bpm <= 110.0 && dense >= 0.85,
+        Some(_) => false,
+        None => server.bpm <= 120.0 && dense >= 0.6,
+    };
+    let g = if double {
+        say(&format!(
+            "빠르기: 서버가 {} 로 절반을 잡아 {} 로 고침 (박 간격 비 {}, 반 박 자리 음 {:.0}%)",
+            server.bpm,
+            (server.bpm * 2.0).min(300.0),
+            ratio.map(|r| format!("{:.2}", r)).unwrap_or_else(|| "-".into()),
+            dense * 100.0
+        ));
+        server.doubled()
+    } else {
+        say(&format!("빠르기: 서버 {} 그대로 (박 간격 비 {}, 반 박 자리 음 {:.0}%)", server.bpm, ratio.map(|r| format!("{:.2}", r)).unwrap_or_else(|| "-".into()), dense * 100.0));
+        server
+    };
+    beat_grid(g, local, -0.02, log)
+}
+
+/// Beat This! 박으로 만든 격자가 서버 격자보다 원곡 타격에 잘 붙으면(8분 칸 맞음 정도가 margin 넘게 높으면) 그것을 쓴다.
+/// 서버 박은 곡 안에서 빠르기가 조금씩 흔들려(12-03 OST 시험: 120 BPM 곡이 117~127) 음이 칸에서 밀리는 일이 있다.
+/// 빠르기가 서버와 5% 넘게 다르거나 박이 고르지 않으면(루바토) 서버 격자 그대로.
+fn beat_grid(g: Grid, local: &crate::audio::StemLocal, margin: f64, log: Log) -> Grid {
+    let say = |m: &str| {
+        if let Some(l) = log {
+            l(m);
+        }
+    };
+    let Some(b) = &local.beats else { return g };
+    let Some(bg) = Grid::from_beats(&b.beats, &b.downbeats, 60.0 / g.bpm) else {
+        say("박: Beat This! 박이 고르지 않아 서버 박을 씀");
+        return g;
+    };
+    if (bg.bpm / g.bpm - 1.0).abs() >= 0.05 {
+        say(&format!("박: Beat This! 빠르기({})가 서버({})와 달라 서버 박을 씀", bg.bpm, g.bpm));
+        return g;
+    }
+    let (cs, cb) = (g.coherence(&local.onsets), bg.coherence(&local.onsets));
+    if cb > cs + margin {
+        say(&format!("박: Beat This! 박·마디 첫 박에 맞춤 (빠르기 {}, {}박자, 박 맞음 {:.2} → {:.2})", bg.bpm, bg.beats_per_bar, cs, cb));
+        bg
+    } else {
+        say(&format!("박: 서버 박이 더 잘 맞아 그대로 (박 맞음 서버 {:.2}, Beat This! {:.2})", cs, cb));
+        g
+    }
+}
+
+/// 리듬게임곡 고품질 (서버 + 내 PC): 밴드 곡 고품질 합주 바탕 + 박·마디에 단단히 맞추기(절반 빠르기 고침, 16분 격자),
+/// 서버 멜로디가 빈 마디(보컬 없는 구간의 신스 리드)는 내 PC 의 선율 악기에서 찾은 줄로.
+pub fn transcribe_rhythm(path: &str, prog: Option<&Arc<Progress>>, log: Log) -> Result<Vec<u8>, String> {
+    let say = |m: &str| {
+        if let Some(l) = log {
+            l(m);
+        }
+    };
+    check_length(path)?;
+    prepare_local(crate::audio::AudioMode::ServerRhythm, prog, log)?;
+    let (server, local) = with_local(path, prog, log, true, "박·선율·베이스·드럼 나누는 중 (내 PC)", |p, lp, l| crate::audio::stem_local(p, true, lp, l));
+    let res = server?;
+    let sgrid = Grid::from_result(&res)?;
+    let (local, band) = match local {
+        Ok(l) => {
+            let band = Ok(l.band.clone());
+            (Some(l), band)
+        }
+        Err(e) => (None, Err(e)),
+    };
+    let grid = match &local {
+        Some(l) => rhythm_grid(sgrid, l, log),
+        None => sgrid,
+    };
+    let (mel_raw, chords_raw) = result_raw(&res)?;
+    let mut melody = snap_notes(&grid, &mel_raw);
+    if let Some(l) = &local {
+        let lead = mono_line(snap_notes(&grid, &crate::audio::lead_line(&l.poly, 55)), grid.q());
+        // 시험용: 찾은 선율 줄을 따로 저장
+        if let Some(p) = std::env::var_os("MABIMML_LEAD_DUMP") {
+            let _ = std::fs::write(p, crate::audio::parts_to_smf(&[Part { name: "Lead".into(), notes: lead.clone(), ..Default::default() }], grid.bpm, grid.beats_per_bar));
+        }
+        let (n, of) = fill_sparse(&mut melody, &lead, &grid, &l.poly_env);
+        say(&format!("멜로디: 서버 멜로디가 빈 마디 {}/{}개를 신스 리드 등 선율 악기에서 찾은 줄로 채움", n, of));
+    }
+    let mut chords = snap_notes(&grid, &chords_raw);
+    chords.sort_by(|a, b| a.start.total_cmp(&b.start).then(a.pitch.cmp(&b.pitch)));
+    if melody.is_empty() && chords.is_empty() {
+        return Err("채보 결과에 음이 없습니다".into());
+    }
+    let band = merge_backing(&res, band, log);
+    // 크기 흐름: 내 PC 에서 나눈 소리로 (서버 levels 와 섞으면 크기 기준이 달라짐), 멜로디는 선율 악기 전체 소리로
+    // (보컬 없는 구간의 신스 리드도 들리게)
+    let envs = local.as_ref().map(|l| {
+        let mut e = l.band.envs.clone();
+        e.retain(|(k, _)| *k != "vocal");
+        e.push(("vocal", l.poly_env.clone()));
+        e
+    });
+    let mut out = band_tracks(&grid, Part { notes: melody, ..Default::default() }, Part { notes: chords, ..Default::default() }, band, prog, log, envs)?;
+    lift_melody(&mut out);
+    Ok(finish(&out, &grid, "리듬게임곡 고품질", log))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1032,4 +1607,106 @@ mod tests {
         assert!((parts[0].notes[0].start - 2.0).abs() < 1e-6, "{}", parts[0].notes[0].start);
         assert_eq!(parts[1].notes.len(), 1);
     }
+    fn grid120() -> Grid {
+        // 120 BPM, 16분 칸 = 0.125초, 첫 마디 첫 박 0초
+        Grid { pts: vec![(0.0, 0.0), (100.0, 800.0)], bpm: 120.0, lead: 16.0, beats_per_bar: 4 }
+    }
+
+    #[test]
+    fn half_tempo_doubled() {
+        // 서버가 90 으로 잡은 180 곡: 두 배 격자에서 0.0833초(실제 16분) 음이 칸 하나 차이로 갈라져야
+        let g = Grid { pts: vec![(0.0, 0.0), (60.0, 360.0)], bpm: 90.0, lead: 16.0, beats_per_bar: 4 };
+        let d = g.doubled();
+        assert_eq!(d.bpm, 180.0);
+        let q = d.q();
+        assert!((q - 60.0 / 180.0 / 4.0).abs() < 1e-9);
+        let a = d.snap(1.0);
+        let b = d.snap(1.0 + 60.0 / 180.0 / 4.0);
+        assert!(((b - a) / q - 1.0).abs() < 1e-6, "{} {}", a, b);
+        assert!(d.lead >= 1.0 && d.lead <= 16.0);
+    }
+
+    #[test]
+    fn grid_from_beats() {
+        // 0.5초 박(120 BPM), 중간 박 하나 빠짐 → 간격으로 채움. 마디 첫 박은 0·2·4·6초
+        let mut beats: Vec<f64> = (0..40).map(|i| i as f64 * 0.5 + 0.2).collect();
+        beats.remove(10);
+        let down: Vec<f64> = (0..10).map(|i| i as f64 * 2.0 + 0.2).collect();
+        let g = Grid::from_beats(&beats, &down, 0.5).unwrap();
+        assert_eq!(g.bpm, 120.0);
+        assert_eq!(g.beats_per_bar, 4);
+        // 박 위 음은 칸에 딱, 마디 첫 박은 마디선에
+        let bar = g.bar();
+        let t = g.snap(2.2);
+        assert!((t / bar - (t / bar).round()).abs() < 1e-6, "{} {}", t, bar);
+        // 들쭉날쭉한 박은 None
+        let rubato: Vec<f64> = (0..30).map(|i| i as f64 * 0.5 + if i % 2 == 0 { 0.0 } else { 0.12 }).collect();
+        assert!(Grid::from_beats(&rubato, &[], 0.5).is_none());
+    }
+
+    #[test]
+    fn coherence_prefers_matching_grid() {
+        let g = grid120();
+        let on: Vec<(f64, f64)> = (0..64).map(|i| (i as f64 * 0.25, 1.0)).collect();
+        let off: Vec<(f64, f64)> = (0..64).map(|i| (i as f64 * 0.25 + 0.125, 1.0)).collect();
+        assert!(g.coherence(&on) > 0.99);
+        assert!(g.coherence(&off) < 0.01 || (g.coherence(&off) - 1.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn sparse_bars_filled_from_lead() {
+        let g = grid120();
+        let n = |s: f64, e: f64, p: u8| ANote { start: s, end: e, pitch: p, vel: 80 };
+        // 마디(2초) 0·1 은 서버 멜로디 있음, 마디 2 는 비었음. 선율 줄은 한 옥타브 위에서 계속
+        let mut mel = vec![n(0.0, 1.0, 60), n(1.0, 2.0, 62), n(2.0, 3.0, 64), n(3.0, 4.0, 65), n(4.0, 4.25, 67)];
+        let lead: Vec<ANote> = (0..12).map(|i| n(i as f64 * 0.5, i as f64 * 0.5 + 0.5, 72 + (i % 3) as u8)).collect();
+        let env = crate::audio::Env { hop: 0.5, v: vec![1.0; 20] };
+        let (k, of) = fill_sparse(&mut mel, &lead, &g, &env);
+        assert_eq!((k, of), (1, 3));
+        let bar2: Vec<&ANote> = mel.iter().filter(|x| x.start >= 4.0).collect();
+        assert_eq!(bar2.len(), 4);
+        // 서버 높이로 한 옥타브 내림
+        assert!(bar2.iter().all(|x| x.pitch < 72));
+    }
+
+    #[test]
+    fn melody_lifted_over_accomp() {
+        let n = |v: u8| ANote { start: 0.0, end: 1.0, pitch: 60, vel: v };
+        let mut out = vec![Part { notes: vec![n(51), n(60)], ..Default::default() }, Part { notes: vec![n(90), n(90)], ..Default::default() }];
+        lift_melody(&mut out);
+        let m = out[0].notes.iter().map(|x| x.vel as f64).sum::<f64>() / 2.0;
+        assert!(m >= 97.0, "{}", m);
+        assert!(out[0].notes[0].vel < out[0].notes[1].vel);
+    }
+
+    #[test]
+    fn ost_harmony_keeps_chord_tones_under_melody() {
+        let g = grid120();
+        let n = |s: f64, e: f64, p: u8| ANote { start: s, end: e, pitch: p, vel: 80 };
+        let chords = vec![n(0.0, 8.0, 48), n(0.0, 8.0, 52), n(0.0, 8.0, 55)]; // C
+        let melody = vec![n(0.0, 8.0, 72)];
+        let mut poly = Vec::new();
+        for i in 0..32 {
+            let t = i as f64 * 0.25;
+            poly.push(n(t, t + 0.25, 60)); // C (멜로디와 같은 음이름 → 빠짐)
+            poly.push(n(t, t + 0.25, 64)); // E 남음
+            poly.push(n(t, t + 0.25, 66)); // F# 코드 밖 → 빠짐
+            poly.push(n(t, t + 0.25, 79)); // 멜로디보다 높음 → 빠짐
+            poly.push(n(t, t + 0.25, 55)); // G 남음
+        }
+        let h = ost_harmony(&poly, &melody, &chords, &g).unwrap();
+        assert!(h.iter().all(|x| x.pitch == 64 || x.pitch == 55));
+        assert_eq!(h.len(), 64);
+    }
+
+    #[test]
+    fn new_modes_count_as_server() {
+        use crate::audio::AudioMode as M;
+        for m in [M::ServerOst, M::ServerRhythm] {
+            assert!(m.uses_server());
+            assert_eq!(M::from_key(m.key()), m);
+            assert!(!m.label().to_lowercase().contains("sheetsage"));
+        }
+    }
+
 }
