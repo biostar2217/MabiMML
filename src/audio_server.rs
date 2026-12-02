@@ -414,7 +414,8 @@ pub fn result_to_parts(res: &Value) -> Result<(Vec<Part>, Grid), String> {
 }
 
 /// 링크나 음원 파일을 서버에 보내 차례를 기다렸다가 결과(JSON)를 받는다
-fn submit_and_wait(path_or_url: &str, prog: Option<&Arc<Progress>>, log: Log) -> Result<Value, String> {
+fn submit_and_wait(path_or_url: &str, prog: Option<&Arc<Progress>>, log: Log, backing: bool) -> Result<Value, String> {
+    let want_backing = if backing { "1" } else { "0" };
     let base = server_url();
     if base.is_empty() {
         return Err("고품질 채보 서버 주소가 없습니다".into());
@@ -454,7 +455,7 @@ fn submit_and_wait(path_or_url: &str, prog: Option<&Arc<Progress>>, log: Log) ->
         }
     };
     let created = if crate::audio_yt::is_link(path_or_url) {
-        send(post_retry(|| ag.post(&format!("{}/api/v1/jobs", base)).set("X-Client-Id", &cid).set("X-Speed", &spd).send_json(json!({ "url": path_or_url.trim(), "speed": spd })), prog))?
+        send(post_retry(|| ag.post(&format!("{}/api/v1/jobs", base)).set("X-Client-Id", &cid).set("X-Speed", &spd).set("X-Backing", want_backing).send_json(json!({ "url": path_or_url.trim(), "speed": spd, "backing": backing })), prog))?
     } else {
         say("음원을 줄여서 보내는 중 (24kHz 모노)");
         let bytes = compact_wav(path_or_url)?;
@@ -465,7 +466,7 @@ fn submit_and_wait(path_or_url: &str, prog: Option<&Arc<Progress>>, log: Log) ->
         let name = format!("{}.wav", stem);
         // 헤더에는 ASCII 만: 이름은 퍼센트 인코딩
         let enc: String = name.bytes().map(|b| if b.is_ascii_alphanumeric() || b".-_".contains(&b) { (b as char).to_string() } else { format!("%{:02X}", b) }).collect();
-        send(post_retry(|| ag.post(&format!("{}/api/v1/jobs", base)).set("Content-Type", "audio/wav").set("X-Filename", &enc).set("X-Client-Id", &cid).set("X-Speed", &spd).send_bytes(&bytes), prog))?
+        send(post_retry(|| ag.post(&format!("{}/api/v1/jobs", base)).set("Content-Type", "audio/wav").set("X-Filename", &enc).set("X-Client-Id", &cid).set("X-Speed", &spd).set("X-Backing", want_backing).send_bytes(&bytes), prog))?
     };
     if let Some(n) = created.get("remaining_today").and_then(|v| v.as_i64()) {
         say(&format!("오늘 남은 고품질 채보 횟수: {}번 (한국 시간 자정에 다시 채워져요)", n));
@@ -584,7 +585,7 @@ fn accompany(chords: &[ANote], grid: &Grid) -> (Part, Part) {
 
 /// 링크나 음원 파일을 서버에 보내 결과 MIDI(SMF) 를 받는다 (멜로디·코드, 한 사람 악보용)
 pub fn transcribe(path_or_url: &str, prog: Option<&Arc<Progress>>, log: Log) -> Result<Vec<u8>, String> {
-    let res = submit_and_wait(path_or_url, prog, log)?;
+    let res = submit_and_wait(path_or_url, prog, log, false)?;
     let (mut parts, grid) = result_to_parts(&res)?;
     // 블록 코드 대신 분산 화음 + 베이스 (위 성부부터 멜로디 → 화음1 → 화음2 로 배정됨)
     if parts.len() >= 2 && !parts[1].notes.is_empty() {
@@ -628,6 +629,64 @@ fn restrike_at_bars(notes: &[ANote], bar: f64) -> Vec<ANote> {
         }
     }
     out
+}
+
+/// 서버가 베이스·드럼도 채보해 준 경우(밴드 곡 고품질, 서버 v3 'backing'): (베이스 음, 드럼 타격, 크기 흐름)
+/// 형식: {"bass": [[시작초, 끝초, 음높이, 세기], ...], "drums": [[초, GM 번호, 세기], ...], "levels": {"hop":0.5, "vocal":[...], ...}}
+fn parse_backing(res: &Value) -> Option<(Vec<ANote>, Vec<(f64, f64, u8)>, Option<crate::audio::Envs>)> {
+    let b = res.get("backing")?;
+    let num = |v: &Value, i: usize| v.get(i).and_then(|x| x.as_f64());
+    let bass: Vec<ANote> = b
+        .get("bass")
+        .and_then(|v| v.as_array())
+        .map(|a| {
+            a.iter()
+                .filter_map(|n| {
+                    let (s, e, p) = (num(n, 0)?, num(n, 1)?, num(n, 2)?);
+                    let v = num(n, 3).unwrap_or(90.0);
+                    (e > s && (0.0..128.0).contains(&p)).then(|| ANote { start: s, end: e, pitch: p as u8, vel: v.clamp(1.0, 127.0) as u8 })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let hits: Vec<(f64, f64, u8)> = b
+        .get("drums")
+        .and_then(|v| v.as_array())
+        .map(|a| {
+            a.iter()
+                .filter_map(|n| {
+                    let (t, p) = (num(n, 0)?, num(n, 1)? as i64);
+                    let v = num(n, 2).unwrap_or(90.0);
+                    // 킥·스네어·하이햇은 기본 리듬 정리에 쓰는 번호로, 탐·심벌은 그대로
+                    let g = match p {
+                        35 | 36 => 36,
+                        37..=40 => 38,
+                        42 | 44 | 46 => 42,
+                        x if (27..=87).contains(&x) => x as u8,
+                        _ => return None,
+                    };
+                    Some((t, (v / 127.0).clamp(0.0, 1.0), g))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    if bass.is_empty() && hits.is_empty() {
+        return None;
+    }
+    let envs = b.get("levels").and_then(|l| {
+        let hop = l.get("hop").and_then(|h| h.as_f64()).unwrap_or(0.5);
+        let mut out: crate::audio::Envs = Vec::new();
+        for k in ["vocal", "bass", "drums", "accomp", "guitar", "piano"] {
+            if let Some(a) = l.get(k).and_then(|v| v.as_array()) {
+                let v: Vec<f32> = a.iter().filter_map(|x| x.as_f64()).map(|x| x as f32).collect();
+                if !v.is_empty() {
+                    out.push((k, crate::audio::Env { hop, v }));
+                }
+            }
+        }
+        (!out.is_empty()).then_some(out)
+    });
+    Some((bass, hits, envs))
 }
 
 /// 같은 때 시작하는 코드 음은 위에서 3개만 (네 음 코드의 맨 아래 음은 베이스가 맡으므로 빼서 한 사람 3파트에 들게)
@@ -790,7 +849,7 @@ pub fn transcribe_band(path: &str, prog: Option<&Arc<Progress>>, log: Log) -> Re
     let (server, local) = std::thread::scope(|s| {
         let lp = local_prog.clone();
         let h = s.spawn(move || crate::audio::band_backing(path, Some(&lp), log));
-        let server = submit_and_wait(path, prog, log);
+        let server = submit_and_wait(path, prog, log, true);
         if server.is_err() {
             local_prog.cancel();
         }
@@ -808,6 +867,25 @@ pub fn transcribe_band(path: &str, prog: Option<&Arc<Progress>>, log: Log) -> Re
     });
     let res = server?;
     let (parts, grid) = result_to_parts(&res)?;
+    // 서버가 베이스·드럼까지 채보해 줬으면(더 정확한 분리·채보) 그걸 쓰고, 크기 흐름은 서버 값 → 내 PC 값 순
+    let local = match parse_backing(&res) {
+        Some((bass, hits, envs)) => {
+            say(&format!("서버가 베이스 {}음·드럼 {}타를 채보해 줌 (내 PC 결과 대신 씀)", bass.len(), hits.len()));
+            let (accomp, local_envs) = match &local {
+                Ok(b) => (b.accomp, b.envs.clone()),
+                Err(_) => ((0.0, 0.0, 0.0), Vec::new()),
+            };
+            Ok(crate::audio::BandBacking {
+                bass_share: if bass.is_empty() { 0.0 } else { 1.0 },
+                drum_share: if hits.is_empty() { 0.0 } else { 1.0 },
+                bass,
+                hits,
+                accomp,
+                envs: envs.unwrap_or(local_envs),
+            })
+        }
+        None => local,
+    };
     let mut parts = parts.into_iter();
     let mut melody = parts.next().unwrap_or_default();
     let mut chords = parts.next().unwrap_or_default();
@@ -889,6 +967,16 @@ mod tests {
         assert_eq!(b64_decode("TWFu").unwrap(), b"Man");
         assert_eq!(b64_decode("TWE=").unwrap(), b"Ma");
         assert_eq!(b64_decode("TQ==").unwrap(), b"M");
+    }
+
+    #[test]
+    fn backing_from_server() {
+        let r = json!({"backing": {"bass": [[1.0, 1.5, 40, 100], [2.0, 1.0, 40, 100]], "drums": [[1.0, 36, 120], [1.5, 40, 90], [2.0, 46, 60], [2.5, 49, 100], [3.0, 200, 1]], "levels": {"hop": 0.5, "bass": [0.1, 0.2]}}});
+        let (b, d, e) = parse_backing(&r).unwrap();
+        assert_eq!(b.len(), 1);
+        assert_eq!(d.iter().map(|x| x.2).collect::<Vec<_>>(), vec![36, 38, 42, 49]);
+        assert_eq!(e.unwrap()[0].0, "bass");
+        assert!(parse_backing(&json!({})).is_none());
     }
 
     #[test]
