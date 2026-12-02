@@ -1571,7 +1571,8 @@ pub fn separate_file(path: &str, prog: Option<&Arc<Progress>>) -> Result<(Vec<Ve
     let six = find_file("htdemucs_6s_core.onnx").is_some();
     let cache = std::env::var_os("MABIMML_STEMS_CACHE").map(|d| {
         let stem = Path::new(path).file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
-        (PathBuf::from(d), format!("{}.{}", stem, if six { "6s" } else { "4s" }))
+        let size = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+        (PathBuf::from(d), format!("{}.{}.{}", stem, size, if six { "6s" } else { "4s" }))
     });
     if let Some((d, name)) = &cache {
         let n = if six { 6 } else { 4 };
@@ -1650,9 +1651,12 @@ pub struct StemLocal {
     pub beats: Option<Beats>,
     /// 원곡 전체의 타격 시점 (빠르기 절반 판단용)
     pub onsets: Vec<(f64, f64)>,
+    /// 선율 줄에 넣는 가장 짧은 음 (초)
+    pub min_len: f64,
 }
 
-pub fn stem_local(path: &str, want_beats: bool, prog: Option<&Arc<Progress>>, log: Log) -> Result<StemLocal, String> {
+/// fast: 빠른 곡(리듬게임곡) — 200 BPM 16분음표(75ms)도 잡게 짧은 음까지
+pub fn stem_local(path: &str, want_beats: bool, fast: bool, prog: Option<&Arc<Progress>>, log: Log) -> Result<StemLocal, String> {
     let say = |m: &str| {
         if let Some(l) = log {
             l(m);
@@ -1665,17 +1669,21 @@ pub fn stem_local(path: &str, want_beats: bool, prog: Option<&Arc<Progress>>, lo
     let len = stems[0].len();
     // 선율 악기: 드럼·베이스를 뺀 전부 (보컬 갈래에 독주 악기가 들어가는 일이 많아 함께)
     let mel: Vec<f32> = (0..len).map(|i| stems.iter().enumerate().filter(|(k, _)| *k >= 2).map(|(_, s)| s[i]).sum()).collect();
+    // 전체 소리 = 선율 + 드럼 + 베이스 (나눈 소리는 여기서 놓아 메모리를 줄임)
+    let mix: Vec<f32> = (0..len).map(|i| mel[i] + stems[0][i] + stems[1][i]).collect();
+    drop(stems);
     if let Some(p) = prog {
         p.check().map_err(|_| "취소했습니다".to_string())?;
     }
-    let params = BpParams { min_note_ms: 90.0, min_hz: Some(70.0), ..BpParams::default() };
+    let min_ms = if fast { 60.0 } else { 90.0 };
+    let params = BpParams { min_note_ms: min_ms, min_hz: Some(70.0), ..BpParams::default() };
     let out = bp_infer_with(&resample(&mel, sr, BP_SR), prog, false)?;
     let poly = bp_notes(&out, &params);
     let poly_env = Env::of(&mel, sr);
-    let mix: Vec<f32> = (0..len).map(|i| stems.iter().map(|s| s[i]).sum()).collect();
-    drop(stems);
+    drop(mel);
     let mix22 = resample(&mix, sr, 22050);
-    let onsets = drum_onsets(&mix22, 22050);
+    // 타격 시각은 분석 창(2048) 시작 기준이라 실제보다 창 절반(약 46ms)만큼 이르다 → 창 가운데로 옮김 (격자 맞음 비교용)
+    let onsets: Vec<(f64, f64)> = drum_onsets(&mix22, 22050).into_iter().map(|(t, w)| (t + 1024.0 / 22050.0, w)).collect();
     let beats = if want_beats && find_file("beat_this_small.onnx").is_some() && find_file("mel_spectrogram.onnx").is_some() {
         match beat_track(&mix22) {
             Ok(b) => Some(b),
@@ -1687,15 +1695,18 @@ pub fn stem_local(path: &str, want_beats: bool, prog: Option<&Arc<Progress>>, lo
     } else {
         None
     };
+    if let Some(p) = prog {
+        p.check().map_err(|_| "취소했습니다".to_string())?;
+    }
     say(&format!("내 PC: 선율 악기 음 {}개{}", poly.len(), beats.as_ref().map(|b| format!(", 박 {}개", b.beats.len())).unwrap_or_default()));
-    Ok(StemLocal { band, poly, poly_env, beats, onsets })
+    Ok(StemLocal { band, poly, poly_env, beats, onsets, min_len: min_ms / 1000.0 - 0.005 })
 }
 
 /// 여러 악기가 겹친 채보 음에서 가장 두드러진 선율 한 줄 (연속성 있는 skyline).
-/// 50ms 칸마다 울리는 음 가운데 하나(또는 쉼)를 고르는 비터비: 소리가 크고 높을수록 점수, 음을 바꾸면 벌점(크게 뛸수록 더).
-pub fn lead_line(poly: &[ANote], min_pitch: u8) -> Vec<ANote> {
-    const HOP: f64 = 0.05;
-    let notes: Vec<&ANote> = poly.iter().filter(|n| n.pitch >= min_pitch && n.end - n.start >= 0.08).collect();
+/// 25ms 칸마다 울리는 음 가운데 하나(또는 쉼)를 고르는 비터비: 소리가 크고 높을수록 점수, 음을 바꾸면 벌점(크게 뛸수록 더).
+pub fn lead_line(poly: &[ANote], min_pitch: u8, min_len: f64) -> Vec<ANote> {
+    const HOP: f64 = 0.025;
+    let notes: Vec<&ANote> = poly.iter().filter(|n| n.pitch >= min_pitch && n.end - n.start >= min_len).collect();
     if notes.is_empty() {
         return vec![];
     }
@@ -1769,7 +1780,7 @@ pub fn lead_line(poly: &[ANote], min_pitch: u8) -> Vec<ANote> {
             let n = notes[id];
             let s = (f as f64 * HOP).max(n.start);
             let e = (g as f64 * HOP).min(n.end).max(s);
-            if e - s >= 0.08 {
+            if e - s >= min_len {
                 out.push(ANote { start: s, end: e, pitch: n.pitch, vel: n.vel });
             }
         }
@@ -2303,12 +2314,12 @@ mod tests {
         let n = |s: f64, e: f64, p: u8, v: u8| ANote { start: s, end: e, pitch: p, vel: v };
         // 큰 선율(72→74→76)과 작은 반주(60) 가 겹침 → 선율만 한 줄로
         let poly = vec![n(0.0, 1.0, 72, 100), n(1.0, 2.0, 74, 100), n(2.0, 3.0, 76, 100), n(0.0, 3.0, 60, 40), n(3.0, 4.0, 60, 40)];
-        let l = lead_line(&poly, 55);
+        let l = lead_line(&poly, 55, 0.08);
         assert_eq!(l.iter().filter(|x| x.start < 3.0 - 1e-9).map(|x| x.pitch).collect::<Vec<_>>(), vec![72, 74, 76]);
         for w in l.windows(2) {
             assert!(w[0].end <= w[1].start + 1e-9);
         }
-        assert!(lead_line(&[], 55).is_empty());
+        assert!(lead_line(&[], 55, 0.08).is_empty());
     }
 
 }

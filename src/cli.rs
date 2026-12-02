@@ -38,7 +38,7 @@ MIDI / MusicXML / 악보 PDF 파일을 PC판 마비노기 MML(MML@멜로디,화�
   --no-jabchiel              자브키엘의 악보집용 맞춤을 하지 않음
   --sustain all|bass|off     페달 처리
   --audiveris 경로           Audiveris 실행 파일 경로 (지정하면 기억)
-  --audio-mode piano|song|song-inst|server|server-band|general  음원(mp3·m4a·wav)·링크 채보 방식: 피아노 곡 / 노래·밴드(멜로디 라인 유지) / 노래·밴드(원곡 악기 유지, 악기별 합주) / 고품질(서버, 하루 10곡, 6분까지) / 밴드 곡 고품질 합주(서버+내 PC) / 일반
+  --audio-mode piano|song|song-inst|server|server-band|server-ost|server-rhythm|general  음원(mp3·m4a·wav)·링크 채보 방식: 피아노 곡 / 노래·밴드(멜로디 라인 유지) / 노래·밴드(원곡 악기 유지, 악기별 합주) / 고품질(서버, 하루 10곡, 6분까지) / 밴드 곡 고품질 합주(서버+내 PC) / OST 고품질(서버+내 PC) / 리듬게임곡 고품질(서버+내 PC) / 일반
   --audio-ai                 노래·밴드(멜로디 라인 유지) 채보 뒤 AI(Claude, 서버 중계)로 편곡 다듬기
   --re-ocr                   PDF/이미지를 다시 인식
   --list                     트랙 목록만 보여주고 끝냄
