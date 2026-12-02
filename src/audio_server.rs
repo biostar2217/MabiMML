@@ -790,7 +790,14 @@ pub fn transcribe_band(path: &str, prog: Option<&Arc<Progress>>, log: Log) -> Re
     let mut chords = parts.next().unwrap_or_default();
     // 이름은 합주의 악기 고르기(instrument_for_track)가 읽는다
     melody.name = "Vocal (flute)".into();
+    let raw_chords = chords.notes.clone();
     chords.notes = top_three(restrike_at_bars(&chords.notes, grid.bar()), grid.q());
+    // 원곡에 베이스가 있는데 내 PC 에서 못 찾았거나 작게 잡히면 서버 코드의 근음으로 베이스를 만든다
+    let chord_bass = || {
+        let (_, b) = accompany(&raw_chords, &grid);
+        b
+    };
+    let mut have_bass = false;
     // 반주 악기는 원곡 반주에서 가장 큰 소리로 (기타 → 류트, 피아노 → 피아노, 그 밖(현악·신스) → 바이올린)
     chords.name = match &local {
         Ok(b) if b.accomp.0 >= b.accomp.1 && b.accomp.0 >= b.accomp.2 && b.accomp.0 >= 0.03 => "Guitar (chords)".into(),
@@ -804,11 +811,12 @@ pub fn transcribe_band(path: &str, prog: Option<&Arc<Progress>>, log: Log) -> Re
             let (bass_share, drum_share) = (bk.bass_share, bk.drum_share);
             let (bass, drums, steady) = snap_backing(&grid, &bk.bass, &bk.hits);
             // 확실히 들리는 것만 (원곡 악기 유지와 같은 기준)
-            if bass.len() >= 30 && bass_share >= 0.03 {
-                say(&format!("베이스: 음 {}개", bass.len()));
+            if bass.len() >= 20 && bass_share >= 0.01 {
+                say(&format!("베이스: 음 {}개 (원곡 베이스, 크기 {:.0}%)", bass.len(), bass_share * 100.0));
                 out.push(Part { name: "Bass".into(), program: 33, notes: bass, pedals: vec![], drum: false });
+                have_bass = true;
             } else {
-                say(&format!("베이스: 소리가 작거나 음이 적어 뺌 (크기 {:.0}%)", bass_share * 100.0));
+                say(&format!("베이스: 원곡에서 뚜렷하지 않아(크기 {:.0}%, 음 {}개) 코드 근음으로 만듦", bass_share * 100.0, bass.len()));
             }
             // 드럼은 확실하고(크기 5% 이상) 리듬이 고른(기본 리듬을 따르는 마디 35% 이상) 곡에만 넣는다
             let (drums, steady) = if drum_share >= 0.15 && steady < 0.35 {
@@ -828,7 +836,13 @@ pub fn transcribe_band(path: &str, prog: Option<&Arc<Progress>>, log: Log) -> Re
             if prog.is_some_and(|p| p.is_cancelled()) {
                 return Err("취소했습니다".into());
             }
-            say(&format!("베이스·드럼은 건너뜀: {}", e));
+            say(&format!("내 PC 소리 나누기는 건너뜀: {} (베이스는 코드 근음으로)", e));
+        }
+    }
+    if !have_bass {
+        let b = chord_bass();
+        if !b.notes.is_empty() {
+            out.push(b);
         }
     }
     let n: usize = out.iter().map(|p| p.notes.len()).sum();

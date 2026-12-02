@@ -1385,7 +1385,7 @@ fn song_parts(lr: [Vec<f32>; 2], sr: u32, keep_instruments: bool, prog: Option<&
         if keep_instruments {
             let need = match *si {
                 4 | 5 => 0.08,
-                1 => 0.03,
+                1 => 0.01,
                 _ => 0.0,
             };
             if notes.len() < 30 || share(*si) < need {

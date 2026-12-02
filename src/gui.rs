@@ -426,7 +426,7 @@ pub struct App {
     replay: bool,
     dialogs: Vec<Dialog>,
     /// 음원 곡을 열며 바꾼 설정의 원래 값 (품질, 격자, 볼륨 단계, 볼륨, 합주, 합주 나누기, 드럼)
-    audio_restore: Option<(String, i64, i64, String, bool, String, bool)>,
+    audio_restore: Option<(String, i64, i64, String, bool, String, bool, String)>,
     // 음원·유튜브 채보 창
     yt_open: bool,
     yt_url: String,
@@ -4060,6 +4060,7 @@ impl App {
                 self.saved.ensemble = r.4;
                 self.saved.ensemble_by = r.5;
                 self.saved.drums = r.6;
+                self.saved.players = r.7;
             }
             return;
         }
@@ -4072,6 +4073,7 @@ impl App {
                 self.saved.ensemble,
                 self.saved.ensemble_by.clone(),
                 self.saved.drums,
+                self.saved.players.clone(),
             ));
         }
         self.other.quality = QUALITY_PRESETS[1].0.into();
@@ -4082,6 +4084,8 @@ impl App {
                 self.saved.ensemble = true;
                 self.saved.ensemble_by = ENSEMBLE_BY[1].into();
                 self.saved.drums = true;
+                // 인원을 정해 두었으면 악기를 합쳐 베이스가 다른 악기에 묻히므로 음원 합주는 '자동'(악기마다 한 명)
+                self.saved.players = PLAYER_CHOICES[0].into();
             }
             crate::audio::AudioMode::Song | crate::audio::AudioMode::Server => self.saved.ensemble = false,
             _ => {}
