@@ -13,6 +13,8 @@ const NFFT: usize = 4096;
 const HL: usize = 1024;
 const NBIN: usize = 2048; // 마지막 bin 은 버림
 pub const SOURCES: [&str; 4] = ["drums", "bass", "other", "vocals"];
+/// 6갈래 모델(htdemucs_6s)의 순서
+pub const SOURCES6: [&str; 6] = ["drums", "bass", "other", "vocals", "guitar", "piano"];
 
 fn hann() -> Vec<f64> {
     (0..NFFT).map(|i| 0.5 - 0.5 * (2.0 * std::f64::consts::PI * i as f64 / NFFT as f64).cos()).collect()
@@ -135,7 +137,7 @@ impl Fft {
     }
 }
 
-/// 한 조각 (2, SEG) → (4 소리, 2, SEG)
+/// 한 조각 (2, SEG) → (소리 S개, 2, SEG)
 fn run_segment(sess: &mut ort::session::Session, fft: &Fft, mix: &[Vec<f64>; 2]) -> Result<Vec<[Vec<f64>; 2]>, String> {
     use ort::value::Tensor;
     let z: Vec<Vec<Vec<(f64, f64)>>> = mix.iter().map(|c| fft.spec(c)).collect();
@@ -159,10 +161,11 @@ fn run_segment(sess: &mut ort::session::Session, fft: &Fft, mix: &[Vec<f64>; 2])
     let tm = Tensor::from_array((vec![1i64, 2, SEG as i64], mixv.into_boxed_slice())).map_err(|e| e.to_string())?;
     let tg = Tensor::from_array((vec![1i64, 4, NBIN as i64, t_len as i64], mag.into_boxed_slice())).map_err(|e| e.to_string())?;
     let res = sess.run(ort::inputs!["mix" => tm, "mag" => tg]).map_err(|e| format!("소리 나누기 실패: {}", e))?;
-    let (_, spec) = res["spec"].try_extract_tensor::<f32>().map_err(|e| e.to_string())?; // (1,4,4,2048,T)
+    let (sshape, spec) = res["spec"].try_extract_tensor::<f32>().map_err(|e| e.to_string())?; // (1,S,4,2048,T)
+    let n_src = sshape[1] as usize;
     let (_, wave) = res["wave"].try_extract_tensor::<f32>().map_err(|e| e.to_string())?; // (1,4,2,SEG)
     let mut out = Vec::new();
-    for s in 0..4 {
+    for s in 0..n_src {
         let mut chans: [Vec<f64>; 2] = [Vec::new(), Vec::new()];
         for c in 0..2 {
             let at = |part: usize, f: usize, t: usize| -> f64 { spec[(((s * 4 + c * 2 + part) * NBIN + f) * t_len) + t] as f64 };
@@ -176,7 +179,7 @@ fn run_segment(sess: &mut ort::session::Session, fft: &Fft, mix: &[Vec<f64>; 2])
     Ok(out)
 }
 
-/// 44.1 kHz 스테레오 → 소리 4개 [drums, bass, other, vocals] 각각 [L, R]
+/// 44.1 kHz 스테레오 → 소리 S개 (SOURCES 또는 SOURCES6 순서) 각각 [L, R]
 pub fn separate(
     sess: &mut ort::session::Session,
     lr: &[Vec<f32>; 2],
@@ -201,7 +204,7 @@ pub fn separate(
         let m = w.iter().cloned().fold(0.0, f64::max);
         w.iter().map(|v| v / m).collect()
     };
-    let mut out = vec![[vec![0f64; len], vec![0f64; len]]; 4];
+    let mut out: Vec<[Vec<f64>; 2]> = Vec::new();
     let mut sumw = vec![0f64; len];
     let offsets: Vec<usize> = (0..len).step_by(stride).collect();
     for (k, &off) in offsets.iter().enumerate() {
@@ -222,7 +225,10 @@ pub fn separate(
         });
         let res = run_segment(sess, &fft, &seg)?;
         let trim = delta / 2;
-        for s in 0..4 {
+        if out.is_empty() {
+            out = vec![[vec![0f64; len], vec![0f64; len]]; res.len()];
+        }
+        for s in 0..res.len() {
             for c in 0..2 {
                 for i in 0..chunk_len {
                     out[s][c][off + i] += weight[i] * res[s][c][trim + i];

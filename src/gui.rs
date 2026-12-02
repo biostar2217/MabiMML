@@ -789,6 +789,19 @@ impl App {
             self.other.quality = QUALITY_PRESETS[1].0.into();
             self.quality_chosen();
             self.other.volume = VOLUME_LABELS[2].0.into();
+            match self.audio_mode {
+                crate::audio::AudioMode::SongInst => {
+                    // 원곡 악기 유지: 나눈 소리마다 합주자, 드럼 포함
+                    self.saved.ensemble = true;
+                    self.saved.ensemble_by = ENSEMBLE_BY[1].into();
+                    self.saved.drums = true;
+                }
+                crate::audio::AudioMode::Song => {
+                    // 멜로디 라인 유지: 한 사람 3파트
+                    self.saved.ensemble = false;
+                }
+                _ => {}
+            }
         }
         self.file_label = format!("{} 읽는 중…", base_name(path));
         self.status.clear();

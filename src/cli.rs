@@ -38,7 +38,7 @@ MIDI / MusicXML / 악보 PDF 파일을 PC판 마비노기 MML(MML@멜로디,화�
   --no-jabchiel              자브키엘의 악보집용 맞춤을 하지 않음
   --sustain all|bass|off     페달 처리
   --audiveris 경로           Audiveris 실행 파일 경로 (지정하면 기억)
-  --audio-mode piano|song|general  음원(mp3·m4a·wav) 채보 방식: 피아노 곡 / 노래·밴드 곡 / 일반
+  --audio-mode piano|song|song-inst|general  음원(mp3·m4a·wav) 채보 방식: 피아노 곡 / 노래·밴드(멜로디 라인 유지) / 노래·밴드(원곡 악기 유지, 악기별 합주) / 일반
   --re-ocr                   PDF/이미지를 다시 인식
   --list                     트랙 목록만 보여주고 끝냄
   -r, --rank 랭크            작곡 랭크 (기본 1)
@@ -207,7 +207,7 @@ fn parse(argv: &[String]) -> Result<Option<Args>, String> {
             "--sustain" => a.sustain = choice(val(&mut i)?, &["all", "bass", "off"], "--sustain")?,
             "--audiveris" => a.audiveris = Some(val(&mut i)?),
             "--re-ocr" => a.re_ocr = true,
-            "--audio-mode" => a.audio_mode = crate::audio::AudioMode::from_key(&choice(val(&mut i)?, &["piano", "general", "song"], "--audio-mode")?),
+            "--audio-mode" => a.audio_mode = crate::audio::AudioMode::from_key(&choice(val(&mut i)?, &["piano", "general", "song", "song-inst"], "--audio-mode")?),
             "--list" => a.list = true,
             "-r" | "--rank" => a.rank = val(&mut i)?,
             "--with-song" => a.with_song = true,
@@ -277,6 +277,10 @@ pub fn main(argv: &[String]) -> i32 {
         }
         if !a.volume_set {
             a.volume = "none".into();
+        }
+        if a.audio_mode == crate::audio::AudioMode::SongInst {
+            a.by_instrument = true;
+            a.drums = true;
         }
     }
     let pv: Vec<i64> = a.part_volume.split(',').map(|x| x.trim().parse::<i64>().map(|v| v.clamp(-7, 7))).collect::<Result<_, _>>().unwrap_or_default();
@@ -467,6 +471,20 @@ pub fn main(argv: &[String]) -> i32 {
             Err(e) => {
                 eprintln!("{}", e);
                 return 1;
+            }
+        }
+        // 합주면 합주자마다 따로 (파일이름_p01_악기.mid)
+        let mut players: Vec<i64> = res.scores.iter().map(|s| s.player).filter(|p| *p > 0).collect();
+        players.sort();
+        players.dedup();
+        for p in players {
+            let group: Vec<_> = res.scores.iter().filter(|s| s.player == p).cloned().collect();
+            let inst = group.first().map(|s| s.instrument.clone()).unwrap_or_default();
+            let stem = pv.strip_suffix(".mid").unwrap_or(pv);
+            let path = format!("{}_p{:02}_{}.mid", stem, p, if inst.is_empty() { "기본" } else { inst.as_str() });
+            let prog = crate::convert::preview_program(&inst);
+            if let Err(e) = write_preview(&group, &path, res.sound_shift, prog, false) {
+                eprintln!("{}", e);
             }
         }
     }

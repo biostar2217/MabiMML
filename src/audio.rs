@@ -27,17 +27,20 @@ pub enum AudioMode {
     Piano,
     /// 그 밖의 악기 한 덩어리: Basic Pitch (빠름)
     General,
-    /// 노래·밴드 곡: Demucs 로 보컬·베이스·나머지를 나눈 뒤 따로 채보 (느림)
+    /// 노래·밴드 곡, 멜로디 라인 유지: 보컬=멜로디, 나머지=화음1, 베이스=화음2 (한 사람)
     Song,
+    /// 노래·밴드 곡, 원곡 악기 유지: 보컬·기타·피아노·나머지·베이스·드럼을 트랙으로 (악기별 합주)
+    SongInst,
 }
 
 impl AudioMode {
-    pub const ALL: [AudioMode; 3] = [AudioMode::Piano, AudioMode::Song, AudioMode::General];
+    pub const ALL: [AudioMode; 4] = [AudioMode::Piano, AudioMode::Song, AudioMode::SongInst, AudioMode::General];
     pub fn label(self) -> &'static str {
         match self {
             AudioMode::Piano => "피아노 곡 (정확)",
             AudioMode::General => "일반 (빠름)",
-            AudioMode::Song => "노래·밴드 곡",
+            AudioMode::Song => "노래·밴드: 멜로디 라인 유지",
+            AudioMode::SongInst => "노래·밴드: 원곡 악기 유지",
         }
     }
     pub fn key(self) -> &'static str {
@@ -45,12 +48,14 @@ impl AudioMode {
             AudioMode::Piano => "piano",
             AudioMode::General => "general",
             AudioMode::Song => "song",
+            AudioMode::SongInst => "song-inst",
         }
     }
     pub fn from_key(s: &str) -> AudioMode {
         match s {
             "general" => AudioMode::General,
             "song" => AudioMode::Song,
+            "song-inst" => AudioMode::SongInst,
             _ => AudioMode::Piano,
         }
     }
@@ -73,6 +78,8 @@ pub struct Part {
     pub notes: Vec<ANote>,
     /// 서스테인 페달 (켜짐, 꺼짐) 초
     pub pedals: Vec<(f64, f64)>,
+    /// 드럼 트랙 (10번 채널)
+    pub drum: bool,
 }
 
 // ---------------------------------------------------------------- 파일 위치
@@ -102,8 +109,9 @@ pub fn missing_files(mode: AudioMode) -> Vec<&'static str> {
         AudioMode::Piano => "piano.onnx",
         AudioMode::General => "basic_pitch.onnx",
         AudioMode::Song => "htdemucs_core.onnx",
+        AudioMode::SongInst => "htdemucs_6s_core.onnx",
     });
-    if mode == AudioMode::Song {
+    if matches!(mode, AudioMode::Song | AudioMode::SongInst) {
         need.push("basic_pitch.onnx");
     }
     need.into_iter().filter(|n| find_file(n).is_none()).collect()
@@ -831,7 +839,7 @@ pub fn parts_to_smf(parts: &[Part], bpm: f64) -> Vec<u8> {
     ];
     out.extend(track_chunk(&mut t0));
     for (i, p) in parts.iter().enumerate() {
-        let ch = (if i >= 9 { i + 1 } else { i }) as u8 & 0x0f; // 10번(드럼) 피함
+        let ch = if p.drum { 9u8 } else { (if i >= 9 { i + 1 } else { i }) as u8 & 0x0f }; // 드럼만 10번
         let mut ev: Vec<(u32, u8, Vec<u8>)> = Vec::new();
         let mut name = vec![0xFF, 0x03];
         let nb = p.name.as_bytes();
@@ -881,6 +889,7 @@ pub fn transcribe_parts(path: &str, mode: AudioMode, prog: Option<&Arc<Progress>
             AudioMode::Piano => 0.35,
             AudioMode::General => 0.03,
             AudioMode::Song => 1.0,
+            AudioMode::SongInst => 0.7,
         };
         p.stage(0, Some((secs * per_sec).max(1.0)), "");
     }
@@ -889,15 +898,16 @@ pub fn transcribe_parts(path: &str, mode: AudioMode, prog: Option<&Arc<Progress>
             let a = resample(&pcm, sr, PT_SR);
             let out = piano_infer(&a, prog)?;
             let (notes, pedals) = piano_notes(&out);
-            Ok((vec![Part { name: "Piano".into(), program: 0, notes, pedals }], vec![]))
+            Ok((vec![Part { name: "Piano".into(), program: 0, notes, pedals, drum: false }], vec![]))
         }
         AudioMode::General => {
             let a = resample(&pcm, sr, BP_SR);
             let out = bp_infer(&a, prog)?;
             let notes = bp_notes(&out, &BpParams::default());
-            Ok((vec![Part { name: "Audio".into(), program: 0, notes, pedals: vec![] }], vec![]))
+            Ok((vec![Part { name: "Audio".into(), program: 0, notes, pedals: vec![], drum: false }], vec![]))
         }
-        AudioMode::Song => song_parts(&lr, sr, prog, log),
+        AudioMode::Song => song_parts(&lr, sr, false, prog, log),
+        AudioMode::SongInst => song_parts(&lr, sr, true, prog, log),
     }
 }
 
@@ -970,35 +980,45 @@ pub fn skyline(mut notes: Vec<ANote>, top: bool) -> Vec<ANote> {
     out.into_iter().filter(|n| n.end - n.start >= 0.08).collect()
 }
 
-fn song_parts(lr: &[Vec<f32>; 2], sr: u32, prog: Option<&Arc<Progress>>, log: Log) -> Result<(Vec<Part>, Vec<(f64, f64)>), String> {
+fn song_parts(lr: &[Vec<f32>; 2], sr: u32, keep_instruments: bool, prog: Option<&Arc<Progress>>, log: Log) -> Result<(Vec<Part>, Vec<(f64, f64)>), String> {
     let say = |m: &str| {
         if let Some(l) = log {
             l(m);
         }
     };
-    say("소리 나누기 준비 중 (보컬·베이스·나머지)");
+    say(if keep_instruments { "소리 나누기 준비 중 (보컬·기타·피아노·베이스·드럼·나머지)" } else { "소리 나누기 준비 중 (보컬·베이스·나머지)" });
     let st: [Vec<f32>; 2] = [resample(&lr[0], sr, crate::audio_sep::SR), resample(&lr[1], sr, crate::audio_sep::SR)];
-    let mut sess = open_session("htdemucs_core.onnx")?;
+    let mut sess = open_session(if keep_instruments { "htdemucs_6s_core.onnx" } else { "htdemucs_core.onnx" })?;
     let stems = crate::audio_sep::separate(&mut sess, &st, prog)?;
     drop(sess);
     if let Some(d) = std::env::var_os("MABIMML_AUDIO_STEMS") {
         // 시험용: 나눈 소리 저장 (32비트 실수 wav 대신 원시 f32 모노)
-        for (i, name) in crate::audio_sep::SOURCES.iter().enumerate() {
+        for (i, name) in crate::audio_sep::SOURCES6.iter().enumerate().take(stems.len()) {
             let mono: Vec<u8> = stems[i][0].iter().zip(stems[i][1].iter()).flat_map(|(a, b)| ((a + b) * 0.5).to_le_bytes()).collect();
             let _ = std::fs::write(Path::new(&d).join(format!("{}.f32", name)), mono);
         }
     }
-    // (이름, 소리 번호, 악기, 한 줄로, 설정)
-    let plan: [(&str, usize, u8, Option<bool>, BpParams); 3] = [
-        ("Vocal", 3, 73, Some(true), BpParams { onset_thresh: 0.4, frame_thresh: 0.3, min_note_ms: 80.0, min_hz: Some(90.0), max_hz: Some(1100.0), melodia: true }),
-        ("Other", 2, 0, None, BpParams { min_note_ms: 100.0, ..BpParams::default() }),
-        ("Bass", 1, 33, Some(false), BpParams { min_note_ms: 100.0, max_hz: Some(400.0), ..BpParams::default() }),
-    ];
+    // (이름, 소리 번호, 악기, 한 줄로, 설정). 이름은 합주의 악기 고르기(instrument_for_track)가 읽는다
+    let vocal = BpParams { onset_thresh: 0.4, frame_thresh: 0.3, min_note_ms: 80.0, min_hz: Some(90.0), max_hz: Some(1100.0), melodia: true };
+    let poly = BpParams { min_note_ms: 100.0, ..BpParams::default() };
+    let bass = BpParams { min_note_ms: 100.0, max_hz: Some(400.0), ..BpParams::default() };
+    let plan: Vec<(&str, usize, u8, Option<bool>, BpParams)> = if keep_instruments && stems.len() >= 6 {
+        vec![
+            ("Vocal (flute)", 3, 73, Some(true), vocal),
+            ("Guitar", 4, 25, None, poly),
+            ("Piano", 5, 0, None, poly),
+            ("Other (strings)", 2, 48, None, poly),
+            ("Bass", 1, 33, Some(false), bass),
+        ]
+    } else {
+        vec![("Vocal", 3, 73, Some(true), vocal), ("Other", 2, 0, None, poly), ("Bass", 1, 33, Some(false), bass)]
+    };
+    let n_plan = plan.len();
     let mut parts = Vec::new();
     for (k, (name, si, program, mono, params)) in plan.iter().enumerate() {
         if let Some(p) = prog {
             p.check().map_err(|_| "취소했습니다".to_string())?;
-            p.set(Some(0.97), Some(&format!("{} 채보 중 ({}/3)", name, k + 1)));
+            p.set(Some(0.97), Some(&format!("{} 채보 중 ({}/{})", name, k + 1, n_plan)));
         }
         let m: Vec<f32> = stems[*si][0].iter().zip(stems[*si][1].iter()).map(|(a, b)| (a + b) * 0.5).collect();
         let a = resample(&m, crate::audio_sep::SR, BP_SR);
@@ -1008,10 +1028,23 @@ fn song_parts(lr: &[Vec<f32>; 2], sr: u32, prog: Option<&Arc<Progress>>, log: Lo
             notes = skyline(notes, *top);
         }
         say(&format!("{}: 음 {}개", name, notes.len()));
-        parts.push(Part { name: name.to_string(), program: *program, notes, pedals: vec![] });
+        // 거의 비어 있는 소리(예: 기타 없는 곡의 기타)는 빼기
+        if keep_instruments && notes.len() < 8 {
+            continue;
+        }
+        parts.push(Part { name: name.to_string(), program: *program, notes, pedals: vec![], drum: false });
     }
     let dm: Vec<f32> = stems[0][0].iter().zip(stems[0][1].iter()).map(|(a, b)| (a + b) * 0.5).collect();
-    let drums = drum_onsets(&resample(&dm, crate::audio_sep::SR, 22050), 22050);
+    let hits = drum_hits(&resample(&dm, crate::audio_sep::SR, 22050), 22050);
+    if keep_instruments && hits.len() >= 16 {
+        let notes: Vec<ANote> = hits
+            .iter()
+            .map(|&(t, w, n)| ANote { start: t, end: t + 0.1, pitch: n, vel: (40.0 + 87.0 * w).round().clamp(1.0, 127.0) as u8 })
+            .collect();
+        say(&format!("Drums: 타격 {}개", notes.len()));
+        parts.push(Part { name: "Drums".into(), program: 0, notes, pedals: vec![], drum: true });
+    }
+    let drums = hits.into_iter().map(|h| (h.0, h.1)).collect();
     Ok((parts, drums))
 }
 
@@ -1019,6 +1052,11 @@ fn song_parts(lr: &[Vec<f32>; 2], sr: u32, prog: Option<&Arc<Progress>>, log: Lo
 
 /// 소리의 타격 시점 (스펙트럼 증가량 극대값) → (초, 세기 0~1)
 pub fn drum_onsets(x: &[f32], sr: u32) -> Vec<(f64, f64)> {
+    drum_hits(x, sr).into_iter().map(|h| (h.0, h.1)).collect()
+}
+
+/// 드럼 타격 → (초, 세기, GM 드럼 번호: 36 킥 / 38 스네어 / 42 하이햇)
+pub fn drum_hits(x: &[f32], sr: u32) -> Vec<(f64, f64, u8)> {
     const N: usize = 2048;
     const H: usize = 256;
     if x.len() < N * 4 {
@@ -1032,6 +1070,8 @@ pub fn drum_onsets(x: &[f32], sr: u32) -> Vec<(f64, f64)> {
     let frames = (x.len() - N) / H + 1;
     let mut prev: Vec<f32> = vec![0.0; N / 2 + 1];
     let mut env = vec![0f32; frames];
+    let mut bands = vec![[0f32; 3]; frames];
+    let hz_per_bin = sr as f32 / N as f32;
     for f in 0..frames {
         for k in 0..N {
             buf[k] = x[f * H + k] * win[k];
@@ -1043,6 +1083,10 @@ pub fn drum_onsets(x: &[f32], sr: u32) -> Vec<(f64, f64)> {
             if f > 0 {
                 flux += (m - prev[k]).max(0.0);
             }
+            let hz = k as f32 * hz_per_bin;
+            let e = c.norm_sqr();
+            let b = if hz < 150.0 { 0 } else if hz < 5000.0 { 1 } else { 2 };
+            bands[f][b] += e;
             prev[k] = m;
         }
         env[f] = flux;
@@ -1065,7 +1109,16 @@ pub fn drum_onsets(x: &[f32], sr: u32) -> Vec<(f64, f64)> {
             continue;
         }
         last = i as isize;
-        out.push((i as f64 * H as f64 / sr as f64, (v / emax) as f64));
+        // 소리 갈래: 시작 직후 두 프레임의 대역 에너지 (높은 대역은 작게 나오므로 가중)
+        let mut be = [0f32; 3];
+        for j in i..(i + 3).min(frames) {
+            for b in 0..3 {
+                be[b] += bands[j][b];
+            }
+        }
+        let (lo, mid, hi) = (be[0], be[1], be[2] * 4.0);
+        let note = if lo > mid && lo > hi { 36 } else if hi > mid { 42 } else { 38 };
+        out.push((i as f64 * H as f64 / sr as f64, (v / emax) as f64, note));
     }
     out
 }
@@ -1165,6 +1218,7 @@ mod tests {
             program: 0,
             notes: vec![ANote { start: 0.5, end: 1.0, pitch: 60, vel: 80 }, ANote { start: 1.0, end: 2.0, pitch: 64, vel: 70 }],
             pedals: vec![],
+            drum: false,
         };
         let smf = parts_to_smf(&[p], 120.0);
         let song = crate::midi_io::read_midi_bytes(&smf, false, false).unwrap();
