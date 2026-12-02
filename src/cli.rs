@@ -293,7 +293,7 @@ pub fn main(argv: &[String]) -> i32 {
             a.grid = 32;
         }
         if !a.volume_set {
-            a.volume = "none".into();
+            a.volume = "dynamic".into();
         }
         if matches!(a.audio_mode, crate::audio::AudioMode::SongInst | crate::audio::AudioMode::ServerBand) {
             a.by_instrument = true;

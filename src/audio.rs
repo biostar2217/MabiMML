@@ -1118,13 +1118,104 @@ pub fn parts_to_smf(parts: &[Part], bpm: f64, beats_per_bar: usize) -> Vec<u8> {
     out
 }
 
+// ---------------------------------------------------------------- 파트 음량 (원곡 크기 흐름)
+
+/// 소리 하나의 크기 흐름: 1초 창 RMS 를 0.5초마다, 앞뒤 4초쯤 고르게 (곡 흐름의 큰·작은 구간)
+#[derive(Clone, Debug, Default)]
+pub struct Env {
+    pub hop: f64,
+    pub v: Vec<f32>,
+}
+
+impl Env {
+    pub fn of(x: &[f32], sr: u32) -> Env {
+        let hop = (sr as usize / 2).max(1);
+        let win = sr as usize;
+        let mut raw = Vec::new();
+        let mut i = 0;
+        while i < x.len() {
+            let e = (i + win).min(x.len());
+            let s = (i + hop).saturating_sub(win / 2).min(i);
+            let seg = &x[s..e];
+            let ms = seg.iter().map(|v| v * v).sum::<f32>() / seg.len().max(1) as f32;
+            raw.push(ms.sqrt());
+            i += hop;
+        }
+        // 앞뒤 4프레임(약 4초) 평균
+        let k = 4usize;
+        let v = (0..raw.len())
+            .map(|j| {
+                let a = j.saturating_sub(k);
+                let b = (j + k + 1).min(raw.len());
+                raw[a..b].iter().sum::<f32>() / (b - a) as f32
+            })
+            .collect();
+        Env { hop: 0.5, v }
+    }
+
+    pub fn at(&self, t: f64) -> f32 {
+        if self.v.is_empty() {
+            return 0.0;
+        }
+        let i = ((t / self.hop).round().max(0.0) as usize).min(self.v.len() - 1);
+        self.v[i]
+    }
+
+    /// 큰 구간의 크기 (95번째 백분위)
+    pub fn loud(&self) -> f32 {
+        let mut s = self.v.clone();
+        s.sort_by(|a, b| a.total_cmp(b));
+        s.get(s.len() * 95 / 100).copied().unwrap_or(0.0)
+    }
+}
+
+/// 파트 이름 → 크기 흐름 열쇠 (보컬·반주·기타·피아노·베이스·드럼·전체)
+pub fn level_key(p: &Part) -> &'static str {
+    let n = p.name.to_lowercase();
+    if p.drum {
+        "drums"
+    } else if n.contains("chord") || n.starts_with("strings") || n.starts_with("harmony") || n.starts_with("other") {
+        "accomp"
+    } else if n.starts_with("vocal") || n.starts_with("melody") {
+        "vocal"
+    } else if n.starts_with("bass") {
+        "bass"
+    } else if n.starts_with("guitar") {
+        "guitar"
+    } else if n.starts_with("piano") && !n.contains("chord") {
+        "piano"
+    } else {
+        "accomp"
+    }
+}
+
+/// 원곡에서 나눈 소리마다의 크기에 맞춰 음 세기를 정한다: 가장 큰 파트의 큰 구간이 127(v15),
+/// 크기 비율의 제곱근(들리는 크기)으로 낮추고, 너무 작아도 v6 아래로는 안 내린다. 곡 흐름(조용한·큰 구간)도 따라간다.
+/// to_orig: 지금 음 시각 → 원음 시각
+pub fn apply_levels(parts: &mut [Part], envs: &[(&str, Env)], to_orig: &dyn Fn(f64) -> f64) {
+    let find = |k: &str| envs.iter().find(|(n, _)| *n == k).map(|(_, e)| e).or_else(|| envs.iter().find(|(n, _)| *n == "all").map(|(_, e)| e));
+    let reference = parts.iter().filter_map(|p| find(level_key(p))).map(|e| e.loud()).fold(0.0f32, f32::max);
+    if reference <= 0.0 {
+        return;
+    }
+    for p in parts.iter_mut() {
+        let Some(env) = find(level_key(p)) else { continue };
+        for n in p.notes.iter_mut() {
+            let r = (env.at(to_orig(n.start)) / reference).max(0.0).sqrt().min(1.0);
+            n.vel = (127.0 * r).round().clamp(51.0, 127.0) as u8;
+        }
+    }
+}
+
 // ---------------------------------------------------------------- 전체
 
 /// 음원 파일 → 채보한 트랙들과 (노래 곡이면) 드럼 타격 시점 (초, 세기)
 /// 원음 반주의 크로마 (초, 12음 세기)
 pub type ChromaFrames = Vec<(f64, [f32; 12])>;
 
-pub fn transcribe_parts(path: &str, mode: AudioMode, prog: Option<&Arc<Progress>>, log: Log) -> Result<(Vec<Part>, Vec<(f64, f64)>, Option<Beats>, ChromaFrames), String> {
+pub type Envs = Vec<(&'static str, Env)>;
+
+pub fn transcribe_parts(path: &str, mode: AudioMode, prog: Option<&Arc<Progress>>, log: Log) -> Result<(Vec<Part>, Vec<(f64, f64)>, Option<Beats>, ChromaFrames, Envs), String> {
     ensure_files(mode, prog, log)?;
     let miss = missing_files(mode);
     if !miss.is_empty() {
@@ -1169,29 +1260,33 @@ pub fn transcribe_parts(path: &str, mode: AudioMode, prog: Option<&Arc<Progress>
     } else {
         None
     };
-    let (parts, drums, chroma) = match mode {
+    let all_env = Env::of(&mono(&lr), sr);
+    let (parts, drums, chroma, mut envs) = match mode {
         AudioMode::Piano => {
             let a = resample(&mono(&lr), sr, PT_SR);
             let out = piano_infer(&a, prog)?;
             let (notes, pedals) = piano_notes(&out);
-            Ok((vec![Part { name: "Piano".into(), program: 0, notes, pedals, drum: false }], vec![], vec![]))
+            Ok((vec![Part { name: "Piano".into(), program: 0, notes, pedals, drum: false }], vec![], vec![], Envs::new()))
         }
         AudioMode::General => {
             let a = resample(&mono(&lr), sr, BP_SR);
             let out = bp_infer(&a, prog)?;
             let notes = bp_notes(&out, &BpParams::default());
-            Ok((vec![Part { name: "Audio".into(), program: 0, notes, pedals: vec![], drum: false }], vec![], vec![]))
+            Ok((vec![Part { name: "Audio".into(), program: 0, notes, pedals: vec![], drum: false }], vec![], vec![], Envs::new()))
         }
         AudioMode::Song => song_parts(lr, sr, false, prog, log),
         AudioMode::SongInst => song_parts(lr, sr, true, prog, log),
         AudioMode::Server | AudioMode::ServerBand => Err("고품질(서버) 방식은 서버에서 채보합니다".to_string()),
     }?;
-    Ok((parts, drums, beats, chroma))
+    envs.push(("all", all_env));
+    Ok((parts, drums, beats, chroma, envs))
 }
 
 /// ai_refine: 노래·밴드(멜로디 라인 유지)에서 정리 뒤 Claude(서버 중계)로 한 번 더 다듬기 (선택, 기본 끔)
 pub fn transcribe_to_smf(path: &str, mode: AudioMode, ai_refine: bool, prog: Option<&Arc<Progress>>, log: Log) -> Result<Vec<u8>, String> {
-    let (mut parts, drum_onsets, beats, mut chroma) = transcribe_parts(path, mode, prog, log)?;
+    let (mut parts, drum_onsets, beats, mut chroma, envs) = transcribe_parts(path, mode, prog, log)?;
+    // 박 맞추기로 바뀐 시각을 원음 시각으로 되돌리는 값 (음량 적용용)
+    let (mut shift_used, mut scale_used) = (0.0f64, 1.0f64);
     let n: usize = parts.iter().map(|p| p.notes.len()).sum();
     if n == 0 {
         return Err("음을 하나도 찾지 못했습니다. 다른 채보 방식을 골라 보세요".into());
@@ -1222,6 +1317,8 @@ pub fn transcribe_to_smf(path: &str, mode: AudioMode, ai_refine: bool, prog: Opt
                 None => p4 - phase, // 첫 박 앞에 여유를 두고 박을 박 자리에
             };
             let scale = bpm / bpm_r;
+            shift_used = shift;
+            scale_used = scale;
             for c in chroma.iter_mut() {
                 c.0 = (c.0 + shift) * scale;
             }
@@ -1284,6 +1381,8 @@ pub fn transcribe_to_smf(path: &str, mode: AudioMode, ai_refine: bool, prog: Opt
             }
         }
     }
+    // 파트마다 원곡 크기 흐름에 맞춘 세기 (채보 기본 볼륨은 '벨로시티 반영')
+    apply_levels(&mut parts, &envs, &|t| t / scale_used - shift_used);
     let smf = parts_to_smf(&parts, bpm, bpb);
     // 시험용: 채보한 MIDI 그대로 저장
     if let Some(p) = std::env::var_os("MABIMML_AUDIO_DUMP") {
@@ -1319,7 +1418,7 @@ pub fn skyline(mut notes: Vec<ANote>, top: bool) -> Vec<ANote> {
     out.into_iter().filter(|n| n.end - n.start >= 0.08).collect()
 }
 
-fn song_parts(lr: [Vec<f32>; 2], sr: u32, keep_instruments: bool, prog: Option<&Arc<Progress>>, log: Log) -> Result<(Vec<Part>, Vec<(f64, f64)>, ChromaFrames), String> {
+fn song_parts(lr: [Vec<f32>; 2], sr: u32, keep_instruments: bool, prog: Option<&Arc<Progress>>, log: Log) -> Result<(Vec<Part>, Vec<(f64, f64)>, ChromaFrames, Envs), String> {
     let say = |m: &str| {
         if let Some(l) = log {
             l(m);
@@ -1409,7 +1508,15 @@ fn song_parts(lr: [Vec<f32>; 2], sr: u32, keep_instruments: bool, prog: Option<&
     let len = stems[1].len();
     let acc: Vec<f32> = (0..len).map(|i| stems.iter().enumerate().filter(|(k, _)| *k != 0 && *k != 3).map(|(_, s)| s[i]).sum()).collect();
     let chroma = audio_chroma(&resample(&acc, crate::audio_sep::SR, 22050), 22050);
-    Ok((parts, drums, chroma))
+    let mut envs: Envs = vec![("drums", Env::of(&stems[0], crate::audio_sep::SR)), ("bass", Env::of(&stems[1], crate::audio_sep::SR)), ("vocal", Env::of(&stems[3], crate::audio_sep::SR))];
+    // 반주: 보컬·드럼·베이스를 뺀 나머지 전부, 6갈래면 기타·피아노 따로도
+    let rest: Vec<f32> = (0..len).map(|i| stems.iter().enumerate().filter(|(k, _)| *k >= 2 && *k != 3).map(|(_, s)| s[i]).sum()).collect();
+    envs.push(("accomp", Env::of(&rest, crate::audio_sep::SR)));
+    if stems.len() >= 6 {
+        envs.push(("guitar", Env::of(&stems[4], crate::audio_sep::SR)));
+        envs.push(("piano", Env::of(&stems[5], crate::audio_sep::SR)));
+    }
+    Ok((parts, drums, chroma, envs))
 }
 
 /// 밴드 곡 고품질 합주의 내 PC 몫: 6갈래로 소리를 나눠 베이스 음·드럼 타격을 찾고,
@@ -1421,6 +1528,8 @@ pub struct BandBacking {
     pub drum_share: f64,
     /// 반주 소리 비율: (기타, 피아노, 그 밖)
     pub accomp: (f64, f64, f64),
+    /// 나눈 소리마다의 크기 흐름 (원음 시각)
+    pub envs: Envs,
 }
 
 pub fn band_backing(path: &str, prog: Option<&Arc<Progress>>, log: Log) -> Result<BandBacking, String> {
@@ -1462,7 +1571,10 @@ pub fn band_backing(path: &str, prog: Option<&Arc<Progress>>, log: Log) -> Resul
         accomp.1 * 100.0,
         accomp.2 * 100.0
     ));
-    Ok(BandBacking { bass, hits, bass_share: share(1), drum_share: share(0), accomp })
+    let sr = crate::audio_sep::SR;
+    let rest: Vec<f32> = (0..stems[0].len()).map(|i| stems.iter().enumerate().filter(|(k, _)| *k >= 2 && *k != 3).map(|(_, s)| s[i]).sum()).collect();
+    let envs: Envs = vec![("drums", Env::of(&stems[0], sr)), ("bass", Env::of(&stems[1], sr)), ("vocal", Env::of(&stems[3], sr)), ("accomp", Env::of(&rest, sr))];
+    Ok(BandBacking { bass, hits, bass_share: share(1), drum_share: share(0), accomp, envs })
 }
 // ---------------------------------------------------------------- 보컬 멜로디 (CREPE)
 

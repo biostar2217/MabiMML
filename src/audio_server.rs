@@ -334,6 +334,16 @@ impl Grid {
         a.1 + (t - a.0) / (b.0 - a.0).max(1e-9) * (b.1 - a.1)
     }
 
+    /// 결과 MIDI 의 초 → 원음의 초 (snap 의 거꾸로, 음량 흐름을 찾을 때)
+    pub fn to_time(&self, out_t: f64) -> f64 {
+        let sb = out_t / self.q() - self.lead;
+        let pts = &self.pts;
+        let n = pts.len();
+        let i = pts.partition_point(|p| p.1 <= sb).clamp(1, n - 1);
+        let (a, b) = (pts[i - 1], pts[i]);
+        a.0 + (sb - a.1) / (b.1 - a.1).max(1e-9) * (b.0 - a.0)
+    }
+
     /// 16분음표 한 칸의 길이(초, 결과 MIDI 에서)
     pub fn q(&self) -> f64 {
         60.0 / self.bpm / SB_PER_Q
@@ -583,6 +593,17 @@ pub fn transcribe(path_or_url: &str, prog: Option<&Arc<Progress>>, log: Log) -> 
         parts.push(h);
         parts.push(b);
     }
+    // 곡 흐름에 따른 크기 (나눈 소리가 없어 전체 크기로), 반주는 멜로디보다 한두 단계 작게
+    if let Ok((lr, sr)) = crate::audio::decode_file(path_or_url) {
+        let mono: Vec<f32> = lr[0].iter().zip(lr[1].iter()).map(|(a, b)| (a + b) * 0.5).collect();
+        let envs = vec![("all", crate::audio::Env::of(&mono, sr))];
+        crate::audio::apply_levels(&mut parts, &envs, &|t| grid.to_time(t));
+        for p in parts.iter_mut().skip(1) {
+            for n in p.notes.iter_mut() {
+                n.vel = ((n.vel as f64) * 0.85).round().max(51.0) as u8;
+            }
+        }
+    }
     let n: usize = parts.iter().map(|p| p.notes.len()).sum();
     if let Some(l) = log {
         l(&format!("고품질 채보 결과 받음 (음 {}개, 빠르기 {})", n, grid.bpm));
@@ -808,6 +829,7 @@ pub fn transcribe_band(path: &str, prog: Option<&Arc<Progress>>, log: Log) -> Re
     };
     say(&format!("반주 악기: {}", match chords.name.as_str() { "Guitar (chords)" => "류트(원곡 기타)", "Strings (chords)" => "바이올린(원곡 현악·신스)", _ => "피아노" }));
     let mut out = vec![melody, chords];
+    let band_envs = local.as_ref().ok().map(|b| b.envs.clone());
     match local {
         Ok(bk) => {
             let (bass_share, drum_share) = (bk.bass_share, bk.drum_share);
@@ -846,6 +868,9 @@ pub fn transcribe_band(path: &str, prog: Option<&Arc<Progress>>, log: Log) -> Re
         if !b.notes.is_empty() {
             out.push(b);
         }
+    }
+    if let Some(envs) = &band_envs {
+        crate::audio::apply_levels(&mut out, envs, &|t| grid.to_time(t));
     }
     let n: usize = out.iter().map(|p| p.notes.len()).sum();
     say(&format!("밴드 곡 고품질 합주: 트랙 {}개, 음 {}개, 빠르기 {}", out.len(), n, grid.bpm));

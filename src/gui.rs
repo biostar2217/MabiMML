@@ -4078,7 +4078,8 @@ impl App {
         }
         self.other.quality = QUALITY_PRESETS[1].0.into();
         self.quality_chosen();
-        self.other.volume = VOLUME_LABELS[2].0.into();
+        // 원곡 크기 흐름으로 정한 세기를 v값으로 (12-02 남븝님: 파트·구간마다 알아서)
+        self.other.volume = VOLUME_LABELS[0].0.into();
         match self.audio_mode {
             crate::audio::AudioMode::SongInst | crate::audio::AudioMode::ServerBand => {
                 self.saved.ensemble = true;
