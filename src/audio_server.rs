@@ -69,6 +69,40 @@ fn machine_guid() -> Option<String> {
 fn machine_guid() -> Option<String> {
     None
 }
+/// 고품질 속도: "slow"(57 PC, 대기열) / "fast"(런포드). 설정 ss2_speed, 없으면 slow
+pub fn speed() -> String {
+    match crate::config::load().get("ss2_speed").and_then(|v| v.as_str()) {
+        Some("fast") => "fast".into(),
+        _ => "slow".into(),
+    }
+}
+
+/// 오늘 남은 횟수 (서버 API v2 /api/v1/quota). 서버가 아직 v1 이면(404) 고속은 준비 중으로
+#[derive(Clone, Debug, Default)]
+pub struct Quota {
+    pub slow: Option<(i64, i64)>,
+    pub fast: Option<(i64, i64)>,
+    pub fast_available: bool,
+}
+
+pub fn fetch_quota() -> Result<Quota, String> {
+    let r = agent(10).get(&format!("{}/api/v1/quota", server_url())).set("X-Client-Id", &client_id()).call();
+    let v: Value = match r {
+        Ok(resp) => resp.into_json().map_err(|_| "남은 횟수를 읽지 못했습니다".to_string())?,
+        Err(ureq::Error::Status(404, _)) => return Ok(Quota::default()),
+        Err(e) => return Err(format!("남은 횟수를 확인하지 못했습니다 ({})", e.kind())),
+    };
+    let pair = |k: &str| {
+        let o = v.get(k)?;
+        Some((o.get("remaining")?.as_i64()?, o.get("limit")?.as_i64()?))
+    };
+    Ok(Quota {
+        slow: pair("slow"),
+        fast: pair("fast"),
+        fast_available: v.get("fast").and_then(|f| f.get("available")).and_then(|a| a.as_bool()).unwrap_or(false),
+    })
+}
+
 /// 고품질 채보 서버가 받는 가장 긴 곡 (남븝님 12-02: 6분 넘는 곡은 받지 않음)
 pub const MAX_SECS: f64 = 360.0;
 
@@ -326,6 +360,10 @@ fn submit_and_wait(path_or_url: &str, prog: Option<&Arc<Progress>>, log: Log) ->
     let ag = agent(600);
     say("고품질 채보 서버에 보내는 중");
     let cid = client_id();
+    let spd = speed();
+    if spd == "fast" {
+        say("고속으로 보냅니다");
+    }
     // 이미 대기 중인 곡이 있으면(429) 그 작업을 이어서 기다림
     let send = |r: Result<ureq::Response, ureq::Error>| -> Result<Value, String> {
         match r {
@@ -349,7 +387,7 @@ fn submit_and_wait(path_or_url: &str, prog: Option<&Arc<Progress>>, log: Log) ->
         }
     };
     let created = if crate::audio_yt::is_link(path_or_url) {
-        send(call_retry(|| ag.post(&format!("{}/api/v1/jobs", base)).set("X-Client-Id", &cid).send_json(json!({ "url": path_or_url.trim() })), prog, false))?
+        send(call_retry(|| ag.post(&format!("{}/api/v1/jobs", base)).set("X-Client-Id", &cid).set("X-Speed", &spd).send_json(json!({ "url": path_or_url.trim(), "speed": spd })), prog, false))?
     } else {
         say("음원을 줄여서 보내는 중 (24kHz 모노)");
         let bytes = compact_wav(path_or_url)?;
@@ -360,7 +398,7 @@ fn submit_and_wait(path_or_url: &str, prog: Option<&Arc<Progress>>, log: Log) ->
         let name = format!("{}.wav", stem);
         // 헤더에는 ASCII 만: 이름은 퍼센트 인코딩
         let enc: String = name.bytes().map(|b| if b.is_ascii_alphanumeric() || b".-_".contains(&b) { (b as char).to_string() } else { format!("%{:02X}", b) }).collect();
-        send(call_retry(|| ag.post(&format!("{}/api/v1/jobs", base)).set("Content-Type", "audio/wav").set("X-Filename", &enc).set("X-Client-Id", &cid).send_bytes(&bytes), prog, false))?
+        send(call_retry(|| ag.post(&format!("{}/api/v1/jobs", base)).set("Content-Type", "audio/wav").set("X-Filename", &enc).set("X-Client-Id", &cid).set("X-Speed", &spd).send_bytes(&bytes), prog, false))?
     };
     if let Some(n) = created.get("remaining_today").and_then(|v| v.as_i64()) {
         say(&format!("오늘 남은 고품질 채보 횟수: {}번 (한국 시간 자정에 다시 채워져요)", n));

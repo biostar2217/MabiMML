@@ -384,6 +384,8 @@ pub struct Options {
     pub sustain: String,
     pub split_players: bool,
     pub jabchiel: bool,
+    /// 볼륨 키우기: 곡에서 가장 센 음이 v15 가 되게 세기를 함께 올린다 (아무 MIDI 를 받아 쓰면 작게 나오는 곡용)
+    pub volume_boost: bool,
     pub book: bool,
     pub keep_original: bool,
     pub roles: Option<BTreeMap<usize, String>>,
@@ -451,6 +453,7 @@ impl Default for Options {
             sustain: "all".into(),
             split_players: false,
             jabchiel: true,
+            volume_boost: false,
             book: false,
             keep_original: true,
             roles: None,
@@ -1383,6 +1386,27 @@ pub fn trim_song(song: &Song, start_sec: f64, end_sec: f64) -> (Song, String) {
 }
 
 pub fn convert_song(song: &Song, opts: &Options) -> Res<ConvResult> {
+    if opts.volume_boost {
+        let max = song.tracks.iter().filter(|t| !t.is_drum).flat_map(|t| t.notes.iter()).map(|n| n.vel).fold(0.0f64, f64::max);
+        let mut s2 = song.clone();
+        let mut note = String::new();
+        if max > 0.0 && max < 126.5 {
+            let k = 127.0 / max;
+            for t in s2.tracks.iter_mut() {
+                for n in t.notes.iter_mut() {
+                    if n.vel > 0.0 {
+                        n.vel = (n.vel * k).round().clamp(1.0, 127.0);
+                    }
+                }
+            }
+            note = format!("볼륨 키우기: 가장 센 음이 v15가 되게 세기를 {:.0}% 올렸습니다", (k - 1.0) * 100.0);
+        }
+        let mut res = convert_song(&s2, &Options { volume_boost: false, ..opts.clone() })?;
+        if !note.is_empty() {
+            res.warnings.insert(0, note);
+        }
+        return Ok(res);
+    }
     if opts.cut_start_sec > 0.0 || opts.cut_end_sec > 0.0 {
         let (s2, msg) = trim_song(song, opts.cut_start_sec, opts.cut_end_sec);
         let mut res = convert_song(&s2, &Options { cut_start_sec: 0.0, cut_end_sec: 0.0, keep_original: false, ..opts.clone() })?;
@@ -2561,6 +2585,7 @@ pub fn mobile_export(song: &Song, opts: &Options) -> Res<MobileExport> {
         include_drums: false,
         tempo_all_parts: false,
         jabchiel: false,
+        volume_boost: false,
         book: false,
         flats: false,
         n_numbers: true,

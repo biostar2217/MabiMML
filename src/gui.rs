@@ -72,6 +72,7 @@ fn stem(path: &str) -> String {
 pub struct Saved {
     pub preview_sound: String,
     pub jabchiel: bool,
+    pub volume_boost: bool,
     pub keep_original: bool,
     pub color_theme: String,
     pub instrument: String,
@@ -113,6 +114,7 @@ impl Default for Saved {
         Saved {
             preview_sound: PREVIEW_SOUNDS[0].into(),
             jabchiel: true,
+            volume_boost: false,
             keep_original: true,
             color_theme: theme::DEFAULT_THEME.into(),
             instrument: INSTRUMENT_DEFAULT.into(),
@@ -144,7 +146,7 @@ impl Default for Saved {
 impl Saved {
     fn to_json(&self) -> Value {
         json!({
-            "preview_sound": self.preview_sound, "jabchiel": self.jabchiel, "keep_original": self.keep_original,
+            "preview_sound": self.preview_sound, "jabchiel": self.jabchiel, "volume_boost": self.volume_boost, "keep_original": self.keep_original,
             "color_theme": self.color_theme, "instrument": self.instrument, "low_limit": self.low_limit,
             "gap_mode": self.gap_mode, "align": self.align, "part_vol0": self.part_vol[0], "part_vol1": self.part_vol[1],
             "part_vol2": self.part_vol[2], "ensemble_fix": self.ensemble_fix, "v0_tempo": self.v0_tempo,
@@ -170,6 +172,7 @@ impl Saved {
         if let Some(v) = gs("gap_mode", &|v| GAP_LABELS.iter().any(|g| g.0 == v)) { s.gap_mode = v; }
         if let Some(v) = gs("sustain", &|v| SUSTAIN_LABELS.iter().any(|g| g.0 == v)) { s.sustain = v; }
         if let Some(v) = gb("jabchiel") { s.jabchiel = v; }
+        if let Some(v) = gb("volume_boost") { s.volume_boost = v; }
         if let Some(v) = gb("keep_original") { s.keep_original = v; }
         if let Some(v) = gb("low_limit") { s.low_limit = v; }
         if let Some(v) = gb("align") { s.align = v; }
@@ -431,6 +434,9 @@ pub struct App {
     yt_err: String,
     /// 트랙 배정 칸을 펼쳤는지
     tracks_open: bool,
+    /// 고품질 서버 남은 횟수 (채보 창을 열 때 새로 받음)
+    quota: Option<crate::audio_server::Quota>,
+    quota_rx: Option<Receiver<Result<crate::audio_server::Quota, String>>>,
     audio_file: String,
     // 직접 입력 창
     direct_open: bool,
@@ -578,6 +584,8 @@ impl App {
             yt_url: String::new(),
             yt_err: String::new(),
             tracks_open: false,
+            quota: None,
+            quota_rx: None,
             audio_file: String::new(),
             direct_open: false,
             direct_saved: vec![vec![String::new()], vec![String::new()], vec![String::new()]],
@@ -705,6 +713,7 @@ impl App {
             n_numbers: s.compact,
             keep_original: s.keep_original,
             jabchiel: s.jabchiel,
+            volume_boost: s.volume_boost,
             roles: Some(roles),
             include_drums: s.drums,
             ..Default::default()
@@ -3096,6 +3105,7 @@ impl App {
             self.audio_file.clear();
             self.yt_err.clear();
             self.yt_open = true;
+            self.start_quota();
         }
         let before = (self.saved.keep_original, self.saved.split_players);
         ui.menu_button(sized("MML 붙여넣기 ▼"), |ui| {
@@ -3271,6 +3281,7 @@ impl App {
                     });
                     ui.end_row();
                 });
+                ui.checkbox(&mut self.saved.volume_boost, "볼륨 키우기").on_hover_text("곡 전체 소리가 작게 나올 때: 가장 센 음이 v15가 되게 모든 음의 세기를 함께 올립니다 (셈여림은 그대로)");
                 ui.label(RichText::new(self.pitch_text()).size(12.0).color(p.wine));
                 if !self.tempo_label.is_empty() {
                     ui.label(RichText::new(&self.tempo_label).size(12.0).color(p.muted));
@@ -4044,6 +4055,18 @@ impl App {
         }
     }
 
+    /// 고품질 서버 남은 횟수를 뒤에서 받는다
+    fn start_quota(&mut self) {
+        if self.quota_rx.is_some() {
+            return;
+        }
+        let (tx, rx) = channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(crate::audio_server::fetch_quota());
+        });
+        self.quota_rx = Some(rx);
+    }
+
     /// 음원·유튜브 채보 창: 링크나 음원 파일 + 채보 방식을 한 곳에서 고른다
     fn yt_window(&mut self, ctx: &egui::Context) {
         if !self.yt_open {
@@ -4087,8 +4110,8 @@ impl App {
             use crate::audio::AudioMode as M;
             // 곡 종류부터 고르게 (이름 · 어디서 · 설명)
             let rows: [(M, &str, &str); 6] = [
-                (M::Server, "노래 곡 · 고품질 (서버, 추천)", "멜로디·코드 악보를 깔끔하게 만들어요 · 하루 10곡 · 6분까지 · 차례를 기다릴 수 있어요"),
-                (M::ServerBand, "밴드 곡 · 고품질 합주 (서버 + 내 PC)", "멜로디·코드는 서버, 베이스·드럼은 내 PC에서 나눠 악기별 합주로 · 하루 10곡에 같이 세요"),
+                (M::Server, "노래 곡 · 고품질 (서버, 추천)", "멜로디·코드 악보를 깔끔하게 만들어요 · 6분까지"),
+                (M::ServerBand, "밴드 곡 · 고품질 합주 (서버 + 내 PC)", "멜로디·코드는 서버, 베이스·드럼은 내 PC에서 나눠 악기별 합주로 · 고품질 횟수에 같이 세요"),
                 (M::Song, "노래 곡 · 한 사람 악보 (내 PC)", "보컬은 멜로디, 반주는 화음, 베이스 (한 사람 3파트)"),
                 (M::SongInst, "밴드 곡 · 악기별 합주 (내 PC)", "보컬·기타·피아노·베이스·드럼을 악기별 합주로 (확실히 들리는 악기만)"),
                 (M::Piano, "피아노 곡 (내 PC)", "피아노 전용 모델이라 가장 정확해요"),
@@ -4099,6 +4122,40 @@ impl App {
                     ui.radio_value(&mut mode, m, RichText::new(name).strong());
                     ui.label(RichText::new(desc).size(12.0).color(p.muted));
                 });
+            }
+            if self.quota_rx.is_some() {
+                ui.ctx().request_repaint_after(Duration::from_millis(200));
+            }
+            if let Some(rx) = &self.quota_rx {
+                if let Ok(r) = rx.try_recv() {
+                    self.quota_rx = None;
+                    if let Ok(q) = r {
+                        self.quota = Some(q);
+                    }
+                }
+            }
+            if mode.uses_server() {
+                // 고품질 속도: 저속(대기열) / 고속(런포드). 남은 횟수는 서버에서 받은 값
+                let q = self.quota.clone().unwrap_or_default();
+                let mut spd = crate::audio_server::speed();
+                let before = spd.clone();
+                let count = |x: Option<(i64, i64)>| x.map(|(r, l)| format!(" · 오늘 {}/{} 남음", r, l)).unwrap_or_default();
+                ui.horizontal(|ui| {
+                    ui.label("   고품질 속도");
+                    ui.radio_value(&mut spd, "slow".to_string(), format!("저속 (차례 기다림){}", count(q.slow)));
+                    ui.add_enabled_ui(q.fast_available, |ui| {
+                        let label = if q.fast_available { format!("고속{}", count(q.fast)) } else { "고속 (준비 중)".to_string() };
+                        ui.radio_value(&mut spd, "fast".to_string(), label);
+                    });
+                });
+                if !q.fast_available && spd == "fast" {
+                    spd = "slow".into();
+                }
+                if spd != before {
+                    let mut cfg = config::load();
+                    cfg.insert("ss2_speed".into(), json!(spd));
+                    config::save(&cfg);
+                }
             }
             if mode == M::Song {
                 ui.checkbox(&mut ai, "AI 다듬기 (Claude가 편곡을 한 번 더 다듬음, 시간이 더 걸림)");
@@ -4462,7 +4519,8 @@ impl App {
             0 if audio_shot => {
                 self.yt_open = true;
                 self.yt_url = "https://www.youtube.com/watch?v=wodpaLwL7II".into();
-                wait_ms = 800;
+                self.start_quota();
+                wait_ms = 2500;
             }
             1 if audio_shot => shot = Some("음원_유튜브_채보_창.png"),
             2 if audio_shot => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
