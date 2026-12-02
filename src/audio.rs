@@ -107,7 +107,8 @@ fn find_file(name: &str) -> Option<PathBuf> {
 pub const MODELS_URL: &str = "https://github.com/biostar2217/MabiMML/releases/download/audio-models-v1/";
 
 /// (파일 이름, 바이트 수)
-const MODEL_SIZES: [(&str, u64); 12] = [
+const MODEL_SIZES: [(&str, u64); 13] = [
+    ("scnet.int8.onnx", 12_900_277),
     ("mel_spectrogram.onnx", 270_742),
     ("beat_this_small.onnx", 10_555_592),
     ("onnxruntime.dll", 23_850_016),
@@ -127,7 +128,7 @@ fn need_files(mode: AudioMode) -> Vec<&'static str> {
     match mode {
         AudioMode::Piano => v.push("piano.onnx"),
         AudioMode::General => v.push("basic_pitch.onnx"),
-        AudioMode::Song => v.extend(["htdemucs_core.onnx", "basic_pitch.onnx", "crepe_tiny.onnx"]),
+        AudioMode::Song => v.extend(["scnet.int8.onnx", "basic_pitch.onnx", "crepe_tiny.onnx"]),
         AudioMode::SongInst => v.extend(["htdemucs_6s_core.onnx", "basic_pitch.onnx", "crepe_tiny.onnx"]),
     }
     v
@@ -202,7 +203,7 @@ pub fn missing_files(mode: AudioMode) -> Vec<&'static str> {
     need.push(match mode {
         AudioMode::Piano => "piano.onnx",
         AudioMode::General => "basic_pitch.onnx",
-        AudioMode::Song => "htdemucs_core.onnx",
+        AudioMode::Song => "scnet.int8.onnx",
         AudioMode::SongInst => "htdemucs_6s_core.onnx",
     });
     if matches!(mode, AudioMode::Song | AudioMode::SongInst) {
@@ -1186,9 +1187,14 @@ fn song_parts(lr: [Vec<f32>; 2], sr: u32, keep_instruments: bool, prog: Option<&
     say(if keep_instruments { "소리 나누기 준비 중 (보컬·기타·피아노·베이스·드럼·나머지)" } else { "소리 나누기 준비 중 (보컬·베이스·나머지)" });
     let st: [Vec<f32>; 2] = [resample(&lr[0], sr, crate::audio_sep::SR), resample(&lr[1], sr, crate::audio_sep::SR)];
     drop(lr);
-    let mut sess = open_session(if keep_instruments { "htdemucs_6s_core.onnx" } else { "htdemucs_core.onnx" })?;
-    let stems = crate::audio_sep::separate(&mut sess, st, prog)?;
-    drop(sess);
+    // 멜로디 라인 유지는 SCNet(MIT, 13MB), 원곡 악기 유지는 6갈래가 필요해 htdemucs_6s
+    let stems = if !keep_instruments && find_file("scnet.int8.onnx").is_some() {
+        let mut sess = open_session("scnet.int8.onnx")?;
+        crate::audio_sep::separate_scnet(&mut sess, st, prog)?
+    } else {
+        let mut sess = open_session(if keep_instruments { "htdemucs_6s_core.onnx" } else { "htdemucs_core.onnx" })?;
+        crate::audio_sep::separate(&mut sess, st, prog)?
+    };
     if let Some(d) = std::env::var_os("MABIMML_AUDIO_STEMS") {
         // 시험용: 나눈 소리 저장 (32비트 실수 wav 대신 원시 f32 모노)
         for (i, name) in crate::audio_sep::SOURCES6.iter().enumerate().take(stems.len()) {

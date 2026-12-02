@@ -253,6 +253,163 @@ pub fn separate(
     Ok(out)
 }
 
+// ---------------------------------------------------------------- SCNet (MIT, 4갈래)
+
+/// SCNet(Tong 외 2024, 가중치 MIT — 저자 확인 starrytong/SCNet#35), audiojs 의 int8 ONNX (scnet.int8.onnx).
+/// 신경망만 ONNX: 입력은 채널별 STFT(n 4096, hop 1024, 사각 창, 1/√n, 가운데 반사)의 실수·허수,
+/// 11초(485100) 조각을 조각의 1/2 마다(겹침 2배; 1/4 보다 2배 빠르고 결과는 거의 같음 — 12-02 Ado 곡 Demucs 대비 일치 같음),
+/// 조각마다 앞뒤 1/10 을 직선으로 줄였다 키움. Music-Source-Separation-Training 의 demix() 를 따름.
+const SC_SEG: usize = 485100;
+const SC_FR: usize = 476;
+const SC_BIN: usize = 2049;
+
+fn sc_stft(fwd: &Arc<dyn realfft::RealToComplex<f64>>, x: &[f64]) -> Vec<Vec<(f64, f64)>> {
+    let xp = reflect_pad(x, NFFT / 2, NFFT / 2);
+    let n = 1 + (xp.len() - NFFT) / HL;
+    let norm = 1.0 / (NFFT as f64).sqrt();
+    let mut buf = fwd.make_input_vec();
+    let mut spec = fwd.make_output_vec();
+    (0..n)
+        .map(|i| {
+            buf.copy_from_slice(&xp[i * HL..i * HL + NFFT]);
+            fwd.process(&mut buf, &mut spec).unwrap();
+            spec.iter().map(|c| (c.re * norm, c.im * norm)).collect()
+        })
+        .collect()
+}
+
+fn sc_istft(inv: &Arc<dyn realfft::ComplexToReal<f64>>, z: &[Vec<(f64, f64)>], length: usize) -> Vec<f64> {
+    let n = z.len();
+    let total = NFFT + HL * (n - 1);
+    let mut y = vec![0f64; total];
+    let mut w = vec![0f64; total];
+    let mut spec = inv.make_input_vec();
+    let mut buf = inv.make_output_vec();
+    let scale = (NFFT as f64).sqrt() / NFFT as f64;
+    for (i, fr) in z.iter().enumerate() {
+        for (k, c) in spec.iter_mut().enumerate() {
+            c.re = fr[k].0;
+            c.im = fr[k].1;
+        }
+        spec[0].im = 0.0;
+        spec[NFFT / 2].im = 0.0;
+        inv.process(&mut spec, &mut buf).unwrap();
+        for k in 0..NFFT {
+            y[i * HL + k] += buf[k] * scale;
+            w[i * HL + k] += 1.0;
+        }
+    }
+    let p = NFFT / 2;
+    (0..length).map(|i| if p + i < total { y[p + i] / w[p + i].max(1e-11) } else { 0.0 }).collect()
+}
+
+/// 44.1 kHz 스테레오 → [drums, bass, other, vocals] 모노
+pub fn separate_scnet(sess: &mut ort::session::Session, lr: [Vec<f32>; 2], prog: Option<&Arc<Progress>>) -> Result<Vec<Vec<f32>>, String> {
+    use ort::value::Tensor;
+    let len = lr[0].len();
+    if len == 0 {
+        return Err("소리가 비어 있습니다".into());
+    }
+    let mut planner = RealFftPlanner::<f64>::new();
+    let fwd = planner.plan_fft_forward(NFFT);
+    let inv = planner.plan_fft_inverse(NFFT);
+    // 정규화: 모노 평균의 평균·표준편차(모집단)
+    let mean = (0..len).map(|i| (lr[0][i] as f64 + lr[1][i] as f64) * 0.5).sum::<f64>() / len as f64;
+    let var = (0..len).map(|i| ((lr[0][i] as f64 + lr[1][i] as f64) * 0.5 - mean).powi(2)).sum::<f64>() / len as f64;
+    let std = var.sqrt() + 1e-8;
+    let step = SC_SEG / 2;
+    let border = SC_SEG - step;
+    let padded = len > 2 * border;
+    let norm: Vec<Vec<f64>> = lr.iter().map(|ch| ch.iter().map(|v| (*v as f64 - mean) / std).collect()).collect();
+    drop(lr);
+    let x: Vec<Vec<f64>> = if padded { norm.iter().map(|c| reflect_pad(c, border, border)).collect() } else { norm };
+    let n = x[0].len();
+    let fade = SC_SEG / 10;
+    let mut win = vec![1f64; SC_SEG];
+    for i in 0..fade {
+        win[i] = i as f64 / (fade - 1) as f64;
+        win[SC_SEG - 1 - i] = i as f64 / (fade - 1) as f64;
+    }
+    let mut out = vec![vec![0f32; n]; 4];
+    let mut cnt = vec![0f32; n];
+    let n_seg = if n <= SC_SEG { 1 } else { (n - SC_SEG).div_ceil(step) + 1 };
+    let mut i = 0usize;
+    let mut k = 0usize;
+    loop {
+        if let Some(p) = prog {
+            p.check().map_err(|_| "취소했습니다".to_string())?;
+            p.set(Some(k as f64 / n_seg as f64), Some(&format!("소리 나누는 중 {}/{}", k + 1, n_seg)));
+        }
+        let ln = SC_SEG.min(n - i);
+        let reflect = ln > SC_SEG / 2 + 1;
+        let seg: Vec<Vec<f64>> = x
+            .iter()
+            .map(|c| {
+                let part = &c[i..i + ln];
+                if ln == SC_SEG {
+                    part.to_vec()
+                } else if reflect {
+                    let mut v = reflect_pad(part, 0, SC_SEG - ln);
+                    v.truncate(SC_SEG);
+                    v
+                } else {
+                    let mut v = part.to_vec();
+                    v.resize(SC_SEG, 0.0);
+                    v
+                }
+            })
+            .collect();
+        let z: Vec<Vec<Vec<(f64, f64)>>> = seg.iter().map(|c| sc_stft(&fwd, c)).collect();
+        let nfr = z[0].len().min(SC_FR);
+        let mut spec = vec![0f32; 4 * SC_BIN * SC_FR];
+        for c in 0..2 {
+            for t in 0..nfr {
+                for f in 0..SC_BIN {
+                    spec[((c * 2) * SC_BIN + f) * SC_FR + t] = z[c][t][f].0 as f32;
+                    spec[((c * 2 + 1) * SC_BIN + f) * SC_FR + t] = z[c][t][f].1 as f32;
+                }
+            }
+        }
+        let tin = Tensor::from_array((vec![1i64, 4, SC_BIN as i64, SC_FR as i64], spec.into_boxed_slice())).map_err(|e| e.to_string())?;
+        let res = sess.run(ort::inputs!["mix_spec" => tin]).map_err(|e| format!("소리 나누기 실패: {}", e))?;
+        let (_, o) = res.get("stems_spec").ok_or("소리 나누기 모델 출력(stems_spec)이 없습니다")?.try_extract_tensor::<f32>().map_err(|e| e.to_string())?;
+        let mut w = win.clone();
+        if i == 0 {
+            w[..fade].iter_mut().for_each(|v| *v = 1.0);
+        }
+        let last = i + SC_SEG >= n;
+        if last {
+            w[SC_SEG - fade..].iter_mut().for_each(|v| *v = 1.0);
+        }
+        for s in 0..4 {
+            let mut mono = vec![0f64; SC_SEG];
+            for c in 0..2 {
+                let at = |part: usize, f: usize, t: usize| -> f64 { o[((s * 4 + c * 2 + part) * SC_BIN + f) * SC_FR + t] as f64 };
+                let zc: Vec<Vec<(f64, f64)>> = (0..nfr).map(|t| (0..SC_BIN).map(|f| (at(0, f, t), at(1, f, t))).collect()).collect();
+                let y = sc_istft(&inv, &zc, SC_SEG);
+                for j in 0..SC_SEG {
+                    mono[j] += 0.5 * y[j];
+                }
+            }
+            for j in 0..ln {
+                out[s][i + j] += (mono[j] * w[j]) as f32;
+            }
+        }
+        for j in 0..ln {
+            cnt[i + j] += w[j] as f32;
+        }
+        if last {
+            break;
+        }
+        i += step;
+        k += 1;
+    }
+    let (a, b) = if padded { (border, border + len) } else { (0, len) };
+    Ok(out
+        .into_iter()
+        .map(|st| (a..b).map(|j| ((st[j] as f64 / (cnt[j] as f64).max(1e-8)) * std) as f32).collect())
+        .collect())
+}
 #[cfg(test)]
 mod tests {
     use super::*;
