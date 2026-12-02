@@ -211,11 +211,22 @@ fn download_one(agent: &ureq::Agent, dir: &Path, name: &str, prog: Option<&Arc<P
             let _ = std::fs::remove_file(&tmp);
             return Err("취소했습니다".into());
         }
-        let k = r.read(&mut buf).map_err(|e| format!("{} 받는 중 끊김: {}", name, e))?;
+        let k = match r.read(&mut buf) {
+            Ok(k) => k,
+            Err(e) => {
+                drop(f);
+                let _ = std::fs::remove_file(&tmp);
+                return Err(format!("{} 받는 중 끊김: {}", name, e));
+            }
+        };
         if k == 0 {
             break;
         }
-        f.write_all(&buf[..k]).map_err(|e| e.to_string())?;
+        if let Err(e) = f.write_all(&buf[..k]) {
+            drop(f);
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e.to_string());
+        }
         hasher.update(&buf[..k]);
         got += k as u64;
         if let Some(p) = prog {
@@ -246,8 +257,13 @@ fn download_one(agent: &ureq::Agent, dir: &Path, name: &str, prog: Option<&Arc<P
 /// 보조 파일(박 찾기)은 못 받아도 건너뛴다
 pub fn ensure_files(mode: AudioMode, prog: Option<&Arc<Progress>>, log: Log) -> Result<(), String> {
     let req: Vec<&str> = missing_files(mode);
-    // 박 찾기 모델: 내 PC 방식과 OST·리듬게임곡 고품질만 (노래 곡·밴드 곡 고품질은 서버 박을 씀)
-    let opt: Vec<&str> = if matches!(mode, AudioMode::Server | AudioMode::ServerBand) { vec![] } else { OPTIONAL_FILES.iter().copied().filter(|n| find_file(n).is_none()).collect() };
+    // 박 찾기 모델은 모든 방식에서 받아 둔다 (서버 박이 흔들릴 때 고침). 고품질(서버)는 실행기도 여기서 (못 받아도 채보는 됨)
+    let opt_names: Vec<&str> = if mode == AudioMode::Server {
+        vec!["onnxruntime.dll", "msvcp140.dll", "msvcp140_1.dll", "vcruntime140.dll", "vcruntime140_1.dll", "mel_spectrogram.onnx", "beat_this_small.onnx"]
+    } else {
+        OPTIONAL_FILES.to_vec()
+    };
+    let opt: Vec<&str> = opt_names.into_iter().filter(|n| find_file(n).is_none()).collect();
     if req.is_empty() && opt.is_empty() {
         return Ok(());
     }
@@ -261,7 +277,8 @@ pub fn ensure_files(mode: AudioMode, prog: Option<&Arc<Progress>>, log: Log) -> 
     say(&format!("음원 기능 처음 준비: 필요한 파일 {}개 받는 중 (약 {}MB, 한 번만)", req.len() + opt.len(), total / 1_000_000));
     let dir = crate::config::home().join(".mabimml-rs-audio");
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-    let mut b = ureq::AgentBuilder::new().timeout_connect(std::time::Duration::from_secs(20)).user_agent("MabiMML");
+    // 읽기가 멎으면 60초 뒤 끊음 (선택 파일 하나가 채보 시작을 오래 막지 않게)
+    let mut b = ureq::AgentBuilder::new().timeout_connect(std::time::Duration::from_secs(20)).timeout_read(std::time::Duration::from_secs(60)).user_agent("MabiMML");
     if let Ok(t) = native_tls::TlsConnector::new() {
         b = b.tls_connector(Arc::new(t));
     }
@@ -286,7 +303,13 @@ pub fn ensure_files(mode: AudioMode, prog: Option<&Arc<Progress>>, log: Log) -> 
         match download_one(&agent, &dir, name, prog, done, total) {
             Ok(n) => done += n,
             Err(e) if e == "취소했습니다" => return Err(e),
-            Err(e) => say(&format!("{} — 박·마디 찾기는 건너뜁니다", e)),
+            Err(e) => {
+                say(&format!("{} — 박·마디 찾기는 건너뜁니다", e));
+                // 실행기를 못 받았으면 남은 박 파일도 쓸 수 없으니 그만 받음
+                if name.ends_with(".dll") {
+                    break;
+                }
+            }
         }
     }
     Ok(())
@@ -1638,6 +1661,46 @@ pub fn backing_from_stems(stems: &[Vec<f32>], six: bool, prog: Option<&Arc<Progr
     let rest: Vec<f32> = (0..stems[0].len()).map(|i| stems.iter().enumerate().filter(|(k, _)| *k >= 2 && *k != 3).map(|(_, s)| s[i]).sum()).collect();
     let envs: Envs = vec![("drums", Env::of(&stems[0], sr)), ("bass", Env::of(&stems[1], sr)), ("vocal", Env::of(&stems[3], sr)), ("accomp", Env::of(&rest, sr))];
     Ok(BandBacking { bass, hits, bass_share: share(1), drum_share: share(0), accomp, envs })
+}
+
+/// 고품질(서버)·밴드 곡 고품질의 내 PC 몫: 원곡 전체에서 박·마디(Beat This!)와 타격 시점만 찾는다 (서버 박 고침용).
+/// 박 찾기 파일이 없으면 박은 None
+pub fn local_beats(path: &str, prog: Option<&Arc<Progress>>, log: Log) -> Result<(Option<Beats>, Vec<(f64, f64)>), String> {
+    // 박 찾기 파일이 없으면 풀지 않고 끝 (서버 박 그대로)
+    if !(find_file("beat_this_small.onnx").is_some() && find_file("mel_spectrogram.onnx").is_some() && find_file("onnxruntime.dll").is_some()) {
+        return Ok((None, Vec::new()));
+    }
+    if probe_secs(path).is_some_and(|s| s > crate::audio_server::MAX_SECS + 0.05) {
+        return Err("곡이 6분을 넘어 박 찾기는 하지 않습니다".into());
+    }
+    let (lr, sr) = decode_file(path)?;
+    let mono: Vec<f32> = lr[0].iter().zip(lr[1].iter()).map(|(a, b)| (a + b) * 0.5).collect();
+    drop(lr);
+    let y = resample(&mono, sr, 22050);
+    drop(mono);
+    if let Some(p) = prog {
+        p.check().map_err(|_| "취소했습니다".to_string())?;
+    }
+    // 타격 시각은 분석 창(2048) 시작 기준이라 창 절반만큼 옮김 (stem_local 과 같음)
+    let onsets: Vec<(f64, f64)> = drum_onsets(&y, 22050).into_iter().map(|(t, w)| (t + 1024.0 / 22050.0, w)).collect();
+    if let Some(p) = prog {
+        p.check().map_err(|_| "취소했습니다".to_string())?;
+    }
+    // 타격이 적으면 박을 바꿀 근거가 없으니 박 찾기도 하지 않음
+    let beats = if onsets.len() >= 16 {
+        match beat_track(&y) {
+            Ok(b) => Some(b),
+            Err(e) => {
+                if let Some(l) = log {
+                    l(&format!("박 찾기는 건너뜀: {}", e));
+                }
+                None
+            }
+        }
+    } else {
+        None
+    };
+    Ok((beats, onsets))
 }
 
 /// OST·리듬게임곡 고품질의 내 PC 몫: 밴드 반주 정보 + 선율 악기 소리(보컬·그 밖·기타·피아노)의 다성 채보 + 박

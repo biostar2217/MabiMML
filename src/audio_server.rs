@@ -418,7 +418,11 @@ pub fn snap_notes(grid: &Grid, notes: &[ANote]) -> Vec<ANote> {
 
 /// 서버 결과 → (트랙들, 박 격자). 결과 MIDI 의 음을 16분음표 칸에 맞춘다. 8600 시험의 ss2_to_grid.py 와 같은 방식.
 pub fn result_to_parts(res: &Value) -> Result<(Vec<Part>, Grid), String> {
-    let grid = Grid::from_result(res)?;
+    result_to_parts_with(res, Grid::from_result(res)?)
+}
+
+/// 서버 결과 → 트랙들, 주어진 격자에 맞춤 (내 PC 박으로 고친 격자 등)
+pub fn result_to_parts_with(res: &Value, grid: Grid) -> Result<(Vec<Part>, Grid), String> {
     let (mel_raw, chords_raw) = result_raw(res)?;
     let mut melody = Part { name: "Melody".into(), program: 73, notes: snap_notes(&grid, &mel_raw), ..Default::default() };
     let mut chords = Part { name: "Chords".into(), program: 0, notes: snap_notes(&grid, &chords_raw), ..Default::default() };
@@ -461,8 +465,10 @@ fn submit_and_wait(path_or_url: &str, prog: Option<&Arc<Progress>>, log: Log, ba
                     // 하루 횟수 다 씀 등: 서버 안내 + 다시 쓸 시각
                     let mut m = v.get("error").and_then(|e| e.as_str()).unwrap_or("채보 서버가 바쁩니다. 잠시 뒤 다시 해 보세요").to_string();
                     if let Some(r) = v.get("reset_at").and_then(|e| e.as_str()) {
-                        if r.len() >= 16 && !m.contains(&r[11..16]) {
-                            m.push_str(&format!(" (다시 쓸 수 있는 때: {} {})", &r[5..10].replace('-', "/"), &r[11..16]));
+                        if let (Some(day), Some(hm)) = (r.get(5..10), r.get(11..16)) {
+                            if !m.contains(hm) {
+                                m.push_str(&format!(" (다시 쓸 수 있는 때: {} {})", day.replace('-', "/"), hm));
+                            }
                         }
                     }
                     Err(m)
@@ -471,6 +477,10 @@ fn submit_and_wait(path_or_url: &str, prog: Option<&Arc<Progress>>, log: Log, ba
             other => read_json(other),
         }
     };
+    // 파일 받기·준비 중에 취소했으면 서버에 보내지 않는다 (하루 횟수가 쓰이지 않게)
+    if prog.is_some_and(|p| p.is_cancelled()) {
+        return Err("취소했습니다".into());
+    }
     let created = if crate::audio_yt::is_link(path_or_url) {
         send(post_retry(|| ag.post(&format!("{}/api/v1/jobs", base)).set("X-Client-Id", &cid).set("X-Speed", &spd).set("X-Backing", want_backing).send_json(json!({ "url": path_or_url.trim(), "speed": spd, "backing": backing })), prog))?
     } else {
@@ -637,9 +647,38 @@ fn dump_timemap(grid: &Grid, parts: &[Part]) {
 }
 
 /// 링크나 음원 파일을 서버에 보내 결과 MIDI(SMF) 를 받는다 (멜로디·코드, 한 사람 악보용)
+/// 서버 박이 곡 안에서 흔들릴 때(12-03 시험: 120 BPM 곡이 117~127), 내 PC 에서 찾은 박·마디 격자가
+/// 원곡 타격에 확실히(여백 0.05) 더 잘 맞으면 그것으로. 박이 고르지 않은 곡(루바토)·빠르기가 다른 경우는 서버 박 그대로.
+/// 템포 두 배 고침은 하지 않는다 (리듬게임곡 고품질 전용)
+/// 박자표(마디당 박 수)는 서버 것을 그대로 두고 박 간격·마디 첫 박 자리만 고친다 (12-03 GPT: Summer 4/4 가 2/4 로 바뀌던 것)
+fn fix_grid(res: &Value, local: Option<&(Option<crate::audio::Beats>, Vec<(f64, f64)>)>, log: Log) -> Result<Grid, String> {
+    let g = Grid::from_result(res)?;
+    Ok(match local {
+        Some((beats, onsets)) => beat_grid_with(g, beats.as_ref(), onsets, 0.05, true, log),
+        None => g,
+    })
+}
+
 pub fn transcribe(path_or_url: &str, prog: Option<&Arc<Progress>>, log: Log) -> Result<Vec<u8>, String> {
-    let res = server_result(path_or_url, prog, log, false)?;
-    let (mut parts, grid) = result_to_parts(&res)?;
+    // 6분 넘는 곡은 파일을 받거나 풀기 전에 거절 (머리에 길이가 있는 파일)
+    if !crate::audio_yt::is_link(path_or_url) {
+        check_length(path_or_url)?;
+    }
+    // 박 찾기 파일(처음 한 번)은 못 받아도 서버 박으로 채보한다
+    if let Err(e) = crate::audio::ensure_files(crate::audio::AudioMode::Server, prog, log) {
+        if prog.is_some_and(|p| p.is_cancelled()) {
+            return Err(e);
+        }
+        if let Some(l) = log {
+            l("박 찾기 파일을 받지 못해 서버 박으로 합니다");
+        }
+    }
+    cancelled(prog)?;
+    let (server, beats) = with_local(path_or_url, prog, log, false, "박 찾는 중 (내 PC)", crate::audio::local_beats);
+    cancelled(prog)?;
+    let res = server?;
+    let grid = fix_grid(&res, beats.as_ref().ok(), log)?;
+    let (mut parts, grid) = result_to_parts_with(&res, grid)?;
     // 블록 코드 대신 분산 화음 + 베이스 (위 성부부터 멜로디 → 화음1 → 화음2 로 배정됨)
     if parts.len() >= 2 && !parts[1].notes.is_empty() {
         let (h, b) = accompany(&parts[1].notes, &grid);
@@ -908,7 +947,14 @@ fn with_local<T: Send>(
 ) -> (Result<Value, String>, Result<T, String>) {
     let local_prog = Progress::new(&["베이스·드럼"], None);
     let done = std::sync::atomic::AtomicBool::new(false);
+    struct Stop<'a>(&'a std::sync::atomic::AtomicBool);
+    impl Drop for Stop<'_> {
+        fn drop(&mut self) {
+            self.0.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
     std::thread::scope(|s| {
+        let _stop = Stop(&done);
         let lp = local_prog.clone();
         let h = s.spawn(move || local(path, Some(&lp), log));
         // 서버를 기다리는 동안에도 화면의 취소를 내 PC 몫에 바로 넘긴다
@@ -1083,9 +1129,22 @@ fn finish(out: &[Part], grid: &Grid, what: &str, log: Log) -> Vec<u8> {
 pub fn transcribe_band(path: &str, prog: Option<&Arc<Progress>>, log: Log) -> Result<Vec<u8>, String> {
     check_length(path)?;
     prepare_local(crate::audio::AudioMode::ServerBand, prog, log)?;
-    let (server, local) = with_local(path, prog, log, true, "베이스·드럼 나누는 중 (내 PC)", crate::audio::band_backing);
+    // 박 찾기와 반주 나누기는 따로: 한쪽이 실패해도 다른 쪽 결과는 쓴다
+    let (server, local) = with_local(path, prog, log, true, "베이스·드럼 나누는 중 (내 PC)", |p, lp, l| {
+        let beats = crate::audio::local_beats(p, lp, l);
+        if lp.is_some_and(|x| x.is_cancelled()) {
+            return Err("취소했습니다".to_string());
+        }
+        Ok((crate::audio::band_backing(p, lp, l), beats.ok()))
+    });
+    cancelled(prog)?;
     let res = server?;
-    let (parts, grid) = result_to_parts(&res)?;
+    let (local, beats) = match local {
+        Ok((b, beats)) => (b, beats),
+        Err(e) => (Err(e), None),
+    };
+    let grid = fix_grid(&res, beats.as_ref(), log)?;
+    let (parts, grid) = result_to_parts_with(&res, grid)?;
     let local = merge_backing(&res, local, log);
     let mut parts = parts.into_iter();
     let melody = parts.next().unwrap_or_default();
@@ -1326,7 +1385,7 @@ pub fn transcribe_ost(path: &str, prog: Option<&Arc<Progress>>, log: Log) -> Res
     let sgrid = Grid::from_result(&res)?;
     // 박이 고른 OST 는 Beat This! 박이 더 잘 맞으면 그것으로 (루바토 곡은 서버 박)
     let grid = match &local {
-        Ok(l) => beat_grid(sgrid, l, 0.05, log),
+        Ok(l) => beat_grid(sgrid, l.beats.as_ref(), &l.onsets, 0.05, log),
         Err(_) => sgrid,
     };
     let (mel_raw, chords_raw) = result_raw(&res)?;
@@ -1463,6 +1522,11 @@ impl Grid {
     /// Beat This! 박으로 만든 격자: 박마다 4칸, 빠진 박(또는 절반 빠르기로 잡힌 박 사이)은 period 간격으로 채운다.
     /// 박 간격이 고르지 않으면 None
     pub fn from_beats(beats: &[f64], downbeats: &[f64], period: f64, fallback_bpb: usize) -> Option<Grid> {
+        Self::from_beats_meter(beats, downbeats, period, fallback_bpb, false)
+    }
+
+    /// keep_meter: 마디당 박 수는 fallback_bpb 로 고정 (마디 첫 박 자리만 내 PC 박으로)
+    pub fn from_beats_meter(beats: &[f64], downbeats: &[f64], period: f64, fallback_bpb: usize, keep_meter: bool) -> Option<Grid> {
         if !(period > 0.0 && period.is_finite()) {
             return None;
         }
@@ -1512,7 +1576,7 @@ impl Grid {
         }
         // 마디당 박 수: 2~7 가운데 가장 많은 것, 근거가 약하면(3번 미만) 서버 박자표
         let (best, n) = (2..=7usize).map(|b| (b, cnt[b])).max_by_key(|x| (x.1, x.0 == 4)).unwrap_or((4, 0));
-        let beats_per_bar = if n >= 3 { best } else { fallback_bpb.clamp(2, 7) };
+        let beats_per_bar = if n >= 3 && !keep_meter { best } else { fallback_bpb.clamp(2, 7) };
         let bar = beats_per_bar as f64 * SB_PER_Q;
         let mut votes = vec![0usize; bar as usize];
         for d in &dsb {
@@ -1573,20 +1637,25 @@ fn rhythm_grid(server: Grid, local: &crate::audio::StemLocal, log: Log) -> Grid 
         say(&format!("빠르기: 서버 {} 그대로 (박 간격 비 {}, 반 박 자리 음 {:.0}%)", server.bpm, ratio.map(|r| format!("{:.2}", r)).unwrap_or_else(|| "-".into()), dense * 100.0));
         server
     };
-    beat_grid(g, local, 0.0, log)
+    beat_grid(g, local.beats.as_ref(), &local.onsets, 0.0, log)
 }
 
 /// Beat This! 박으로 만든 격자가 서버 격자보다 원곡 타격에 잘 붙으면(8분 칸 맞음 정도가 margin 넘게 높으면) 그것을 쓴다.
 /// 서버 박은 곡 안에서 빠르기가 조금씩 흔들려(12-03 OST 시험: 120 BPM 곡이 117~127) 음이 칸에서 밀리는 일이 있다.
 /// 빠르기가 서버와 5% 넘게 다르거나 박이 고르지 않으면(루바토) 서버 격자 그대로.
-fn beat_grid(g: Grid, local: &crate::audio::StemLocal, margin: f64, log: Log) -> Grid {
+fn beat_grid(g: Grid, beats: Option<&crate::audio::Beats>, onsets: &[(f64, f64)], margin: f64, log: Log) -> Grid {
+    beat_grid_with(g, beats, onsets, margin, false, log)
+}
+
+/// keep_meter: 서버 박자표를 그대로 씀 (기존 고품질 두 방식)
+fn beat_grid_with(g: Grid, beats: Option<&crate::audio::Beats>, onsets: &[(f64, f64)], margin: f64, keep_meter: bool, log: Log) -> Grid {
     let say = |m: &str| {
         if let Some(l) = log {
             l(m);
         }
     };
-    let Some(b) = &local.beats else { return g };
-    let Some(bg) = Grid::from_beats(&b.beats, &b.downbeats, 60.0 / g.bpm, g.beats_per_bar) else {
+    let Some(b) = beats else { return g };
+    let Some(bg) = Grid::from_beats_meter(&b.beats, &b.downbeats, 60.0 / g.bpm, g.beats_per_bar, keep_meter) else {
         say("박: 내 PC에서 찾은 박이 고르지 않아 서버 박을 씀");
         return g;
     };
@@ -1594,18 +1663,18 @@ fn beat_grid(g: Grid, local: &crate::audio::StemLocal, margin: f64, log: Log) ->
         say(&format!("박: 내 PC에서 찾은 박 빠르기({})가 서버({})와 달라 서버 박을 씀", bg.bpm, g.bpm));
         return g;
     }
-    if local.onsets.len() < 16 {
+    if onsets.len() < 16 {
         return g;
     }
     // 모임 정도로 비교하되, 서버 격자도 잘 모여 있으면(0.3 이상) 두 격자에서의 어긋남이 비슷해야(1/4 칸 안) 바꾼다:
     // 타격 찾기의 늦음은 두 격자에 똑같이 들어가므로, 어긋남 차이가 크면 내 PC 박이 칸 사이에 붙은 것
-    let ((cs, ps), (cb, pb)) = (g.coherence(&local.onsets), bg.coherence(&local.onsets));
+    let ((cs, ps), (cb, pb)) = (g.coherence(onsets), bg.coherence(onsets));
     let dphase = ((pb - ps + 0.5).rem_euclid(1.0) - 0.5).abs();
     if cb > cs + margin && (cs < 0.3 || dphase < 0.25) {
         say(&format!("박: 내 PC에서 찾은 박·마디 첫 박에 맞춤 (빠르기 {}, {}박자, 박 맞음 {:.2} → {:.2})", bg.bpm, bg.beats_per_bar, cs, cb));
         bg
     } else {
-        say(&format!("박: 서버 박이 더 잘 맞아 그대로 (박 맞음 서버 {:.2}, 내 PC {:.2})", cs, cb));
+        say(&format!("박: 고칠 근거가 모자라 서버 박 그대로 (박 맞음 서버 {:.2}, 내 PC {:.2})", cs, cb));
         g
     }
 }
