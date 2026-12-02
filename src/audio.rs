@@ -31,12 +31,18 @@ pub enum AudioMode {
     Song,
     /// 노래·밴드 곡, 원곡 악기 유지: 보컬·기타·피아노·나머지·베이스·드럼을 트랙으로 (악기별 합주)
     SongInst,
-    /// 고품질(서버): 채보 서버의 SheetSage2 로 멜로디·코드 리드시트 (설정에 서버 주소가 있어야)
+    /// 고품질(서버): 채보 서버의 SheetSage2 로 멜로디·코드 리드시트
     Server,
+    /// 밴드 곡 고품질 합주: 멜로디·코드는 서버, 베이스·드럼은 내 PC(SCNet)에서 나눠 악기별 합주로
+    ServerBand,
 }
 
 impl AudioMode {
-    pub const ALL: [AudioMode; 5] = [AudioMode::Piano, AudioMode::Song, AudioMode::SongInst, AudioMode::Server, AudioMode::General];
+    pub const ALL: [AudioMode; 6] = [AudioMode::Piano, AudioMode::Song, AudioMode::SongInst, AudioMode::Server, AudioMode::ServerBand, AudioMode::General];
+    /// 채보 서버를 쓰는 방식 (하루 횟수에 셈)
+    pub fn uses_server(self) -> bool {
+        matches!(self, AudioMode::Server | AudioMode::ServerBand)
+    }
     pub fn label(self) -> &'static str {
         match self {
             AudioMode::Piano => "피아노 곡 (정확)",
@@ -44,6 +50,7 @@ impl AudioMode {
             AudioMode::Song => "노래·밴드: 멜로디 라인 유지",
             AudioMode::SongInst => "노래·밴드: 원곡 악기 유지",
             AudioMode::Server => "고품질 (서버)",
+            AudioMode::ServerBand => "밴드 곡 고품질 합주 (서버 + 내 PC)",
         }
     }
     pub fn key(self) -> &'static str {
@@ -53,6 +60,7 @@ impl AudioMode {
             AudioMode::Song => "song",
             AudioMode::SongInst => "song-inst",
             AudioMode::Server => "server",
+            AudioMode::ServerBand => "server-band",
         }
     }
     pub fn from_key(s: &str) -> AudioMode {
@@ -61,6 +69,7 @@ impl AudioMode {
             "song" => AudioMode::Song,
             "song-inst" => AudioMode::SongInst,
             "server" => AudioMode::Server,
+            "server-band" => AudioMode::ServerBand,
             _ => AudioMode::Piano,
         }
     }
@@ -112,7 +121,7 @@ fn find_file(name: &str) -> Option<PathBuf> {
 pub const MODEL_CREDITS: &str = "음원 채보 기능은 아래 모델·도구를 처음 쓸 때 받아 씁니다 (%USERPROFILE%\\.mabimml-rs-audio).\n\n\
 • 피아노 채보: ByteDance High-resolution Piano Transcription (Qiuqiang Kong 외, 2020). 체크포인트 Zenodo 4034264, CC BY 4.0. ONNX로 변환함.\n\
 • 일반 채보·반주: Spotify Basic Pitch (ICASSP 2022), Apache License 2.0.\n\
-• 소리 나누기(멜로디 라인 유지): SCNet (Tong 외, ICASSP 2024), 가중치 MIT. ONNX: audiojs.\n\
+• 소리 나누기(멜로디 라인 유지·밴드 곡 고품질의 베이스·드럼): SCNet (Tong 외, ICASSP 2024), 가중치 MIT. ONNX: audiojs.\n\
 • 소리 나누기(원곡 악기 유지): Demucs v4 htdemucs_6s (Meta). 코드 MIT, 가중치는 원 저장소 안내를 따름(비상업 이용). 신경망 부분만 ONNX로 내보냄.\n\
 • 노래 음높이: CREPE tiny (Kim 외, 2018), torchcrepe 가중치, MIT. ONNX로 변환함.\n\
 • 박·마디: Beat This! 소형 (CPJKU, ISMIR 2024), MIT. ONNX: beat-this-rs (MIT).\n\
@@ -145,6 +154,7 @@ fn need_files(mode: AudioMode) -> Vec<&'static str> {
         AudioMode::General => v.push("basic_pitch.onnx"),
         AudioMode::Song => v.extend(["scnet.int8.onnx", "basic_pitch.onnx", "crepe_tiny.onnx"]),
         AudioMode::SongInst => v.extend(["htdemucs_6s_core.onnx", "basic_pitch.onnx", "crepe_tiny.onnx"]),
+        AudioMode::ServerBand => v.extend(["scnet.int8.onnx", "basic_pitch.onnx"]),
         AudioMode::Server => return vec![],
     }
     v
@@ -163,7 +173,9 @@ fn model_url(name: &str) -> String {
 }
 fn download_one(agent: &ureq::Agent, dir: &Path, name: &str, prog: Option<&Arc<Progress>>, done: u64, total: u64) -> Result<u64, String> {
     let size = MODEL_SIZES.iter().find(|m| m.0 == name).map(|m| m.1).unwrap_or(0);
-    let resp = agent.get(&model_url(name)).call().map_err(|e| format!("{} 을 받지 못했습니다 ({})", name, e))?;
+    // 서버를 다시 켜는 중(502·503)이면 몇 초 뒤 다시 받는다
+    let url = model_url(name);
+    let resp = crate::audio_server::call_retry(|| agent.get(&url).call(), prog, true).map_err(|e| format!("{} 을 받지 못했습니다 ({})", name, e))?;
     let want_sha = resp.header("X-Sha256").map(|s| s.trim().to_lowercase());
     use sha2::Digest;
     let mut hasher = sha2::Sha256::new();
@@ -214,7 +226,7 @@ fn download_one(agent: &ureq::Agent, dir: &Path, name: &str, prog: Option<&Arc<P
 /// 보조 파일(박 찾기)은 못 받아도 건너뛴다
 pub fn ensure_files(mode: AudioMode, prog: Option<&Arc<Progress>>, log: Log) -> Result<(), String> {
     let req: Vec<&str> = missing_files(mode);
-    let opt: Vec<&str> = if mode == AudioMode::Server { vec![] } else { OPTIONAL_FILES.iter().copied().filter(|n| find_file(n).is_none()).collect() };
+    let opt: Vec<&str> = if mode.uses_server() { vec![] } else { OPTIONAL_FILES.iter().copied().filter(|n| find_file(n).is_none()).collect() };
     if req.is_empty() && opt.is_empty() {
         return Ok(());
     }
@@ -266,11 +278,11 @@ pub fn missing_files(mode: AudioMode) -> Vec<&'static str> {
     need.push(match mode {
         AudioMode::Piano => "piano.onnx",
         AudioMode::General => "basic_pitch.onnx",
-        AudioMode::Song => "scnet.int8.onnx",
+        AudioMode::Song | AudioMode::ServerBand => "scnet.int8.onnx",
         AudioMode::SongInst => "htdemucs_6s_core.onnx",
         AudioMode::Server => unreachable!(),
     });
-    if matches!(mode, AudioMode::Song | AudioMode::SongInst) {
+    if matches!(mode, AudioMode::Song | AudioMode::SongInst | AudioMode::ServerBand) {
         need.push("basic_pitch.onnx");
     }
     need.extend(need_files(mode));
@@ -1102,7 +1114,7 @@ pub fn transcribe_parts(path: &str, mode: AudioMode, prog: Option<&Arc<Progress>
             AudioMode::General => 0.03,
             AudioMode::Song => 1.0,
             AudioMode::SongInst => 0.7,
-            AudioMode::Server => 1.0,
+            AudioMode::Server | AudioMode::ServerBand => 1.0,
         };
         p.stage(0, Some((secs * per_sec).max(1.0)), "");
     }
@@ -1133,7 +1145,7 @@ pub fn transcribe_parts(path: &str, mode: AudioMode, prog: Option<&Arc<Progress>
         }
         AudioMode::Song => song_parts(lr, sr, false, prog, log),
         AudioMode::SongInst => song_parts(lr, sr, true, prog, log),
-        AudioMode::Server => Err("고품질(서버) 방식은 서버에서 채보합니다".to_string()),
+        AudioMode::Server | AudioMode::ServerBand => Err("고품질(서버) 방식은 서버에서 채보합니다".to_string()),
     }?;
     Ok((parts, drums, beats, chroma))
 }
@@ -1359,6 +1371,37 @@ fn song_parts(lr: [Vec<f32>; 2], sr: u32, keep_instruments: bool, prog: Option<&
     let acc: Vec<f32> = (0..len).map(|i| stems.iter().enumerate().filter(|(k, _)| *k != 0 && *k != 3).map(|(_, s)| s[i]).sum()).collect();
     let chroma = audio_chroma(&resample(&acc, crate::audio_sep::SR, 22050), 22050);
     Ok((parts, drums, chroma))
+}
+
+/// 밴드 곡 고품질 합주의 내 PC 몫: SCNet 으로 소리를 나눠 베이스 음과 드럼 타격만 찾는다 (멜로디·코드는 서버).
+/// 돌려주는 것: (베이스 음, 드럼 타격 (초, 세기, GM 번호), 베이스 크기 비율, 드럼 크기 비율)
+pub type BandBacking = (Vec<ANote>, Vec<(f64, f64, u8)>, f64, f64);
+
+pub fn band_backing(path: &str, prog: Option<&Arc<Progress>>, log: Log) -> Result<BandBacking, String> {
+    let say = |m: &str| {
+        if let Some(l) = log {
+            l(m);
+        }
+    };
+    let (lr, sr) = decode_file(path)?;
+    say("베이스·드럼 나누는 중 (내 PC)");
+    let st: [Vec<f32>; 2] = [resample(&lr[0], sr, crate::audio_sep::SR), resample(&lr[1], sr, crate::audio_sep::SR)];
+    drop(lr);
+    let mut sess = open_session("scnet.int8.onnx")?;
+    let stems = crate::audio_sep::separate_scnet(&mut sess, st, prog)?;
+    drop(sess);
+    if stems.len() < 2 {
+        return Err("소리를 나누지 못했습니다".into());
+    }
+    let energy: Vec<f64> = stems.iter().map(|s| s.iter().map(|v| (*v as f64) * (*v as f64)).sum::<f64>() / s.len().max(1) as f64).collect();
+    let etotal: f64 = energy.iter().sum::<f64>().max(1e-12);
+    // stems: 0 드럼, 1 베이스, 2 나머지, 3 보컬 (audio_sep::SOURCES)
+    let bass_params = BpParams { min_note_ms: 100.0, max_hz: Some(400.0), ..BpParams::default() };
+    let out = bp_infer_with(&resample(&stems[1], crate::audio_sep::SR, BP_SR), prog, false)?;
+    let bass = skyline(bp_notes(&out, &bass_params), false);
+    let hits = drum_hits(&resample(&stems[0], crate::audio_sep::SR, 22050), 22050);
+    say(&format!("내 PC: 베이스 음 {}개, 드럼 타격 {}개", bass.len(), hits.len()));
+    Ok((bass, hits, energy[1] / etotal, energy[0] / etotal))
 }
 
 // ---------------------------------------------------------------- 보컬 멜로디 (CREPE)

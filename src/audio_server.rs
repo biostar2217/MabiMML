@@ -69,12 +69,15 @@ fn machine_guid() -> Option<String> {
 fn machine_guid() -> Option<String> {
     None
 }
-/// 올릴 소리: 서버는 24 kHz 모노로 읽으므로 그렇게 줄인 16비트 WAV (10분이면 약 29MB, 서버 한도 60MB)
+/// 고품질 채보 서버가 받는 가장 긴 곡 (남븝님 12-02: 6분 넘는 곡은 받지 않음)
+pub const MAX_SECS: f64 = 360.0;
+
+/// 올릴 소리: 서버는 24 kHz 모노로 읽으므로 그렇게 줄인 16비트 WAV (6분이면 약 17MB, 서버 한도 60MB)
 fn compact_wav(path: &str) -> Result<Vec<u8>, String> {
     let (lr, sr) = crate::audio::decode_file(path)?;
     let secs = lr[0].len() as f64 / sr as f64;
-    if secs > 600.0 {
-        return Err(format!("곡이 너무 깁니다 ({:.0}분). 고품질은 10분까지예요", secs / 60.0));
+    if secs > MAX_SECS + 0.5 {
+        return Err(format!("곡이 너무 깁니다 ({}분 {:02}초). 고품질(서버)은 6분까지예요. 앞뒤를 잘라 6분 안으로 만들거나 내 PC 방식을 골라 주세요", secs as u64 / 60, secs as u64 % 60));
     }
     let mono: Vec<f32> = lr[0].iter().zip(lr[1].iter()).map(|(a, b)| (a + b) * 0.5).collect();
     let y = crate::audio::resample(&mono, sr, 24000);
@@ -109,12 +112,45 @@ fn agent(timeout: u64) -> ureq::Agent {
     b.build()
 }
 
+/// 서버를 다시 켜는 중(502)·잠깐 몰림(503)·게이트웨이 시간 초과(504)면 몇 초 쉬고 다시 묻는다 (3번까지).
+/// transport: 연결 자체가 끊긴 경우도 다시 할지 (POST 는 서버가 이미 받았을 수 있어 하지 않음)
+pub fn call_retry(
+    mut f: impl FnMut() -> Result<ureq::Response, ureq::Error>,
+    prog: Option<&Arc<Progress>>,
+    transport: bool,
+) -> Result<ureq::Response, ureq::Error> {
+    const WAITS: [u64; 3] = [3, 6, 10];
+    let mut k = 0;
+    loop {
+        let r = f();
+        let again = match &r {
+            Err(ureq::Error::Status(502..=504, _)) => true,
+            Err(ureq::Error::Transport(_)) => transport,
+            _ => false,
+        };
+        if !again || k >= WAITS.len() {
+            return r;
+        }
+        for _ in 0..WAITS[k] * 4 {
+            std::thread::sleep(Duration::from_millis(250));
+            if prog.is_some_and(|p| p.is_cancelled()) {
+                return r;
+            }
+        }
+        k += 1;
+    }
+}
+
 fn read_json(r: Result<ureq::Response, ureq::Error>) -> Result<Value, String> {
     match r {
         Ok(resp) => resp.into_json::<Value>().map_err(|_| "채보 서버의 답을 읽지 못했습니다".to_string()),
         Err(ureq::Error::Status(code, resp)) => {
             let v: Value = resp.into_json().unwrap_or(Value::Null);
-            let msg = v.get("error").and_then(|e| e.as_str()).map(|s| s.to_string()).unwrap_or_else(|| format!("채보 서버 오류({})", code));
+            let msg = v.get("error").and_then(|e| e.as_str()).map(|s| s.to_string()).unwrap_or_else(|| {
+                if code == 503 { "채보 서버가 바빠요. 잠시 뒤 다시 해 보세요".to_string() } else { format!("채보 서버 오류({})", code) }
+            });
+            // 동시에 몰리면 503: 서버 문구가 있어도 다시 해 보라는 말을 붙인다
+            let msg = if code == 503 && !msg.contains("다시") { format!("{} (잠시 뒤 다시 해 보세요)", msg) } else { msg };
             Err(msg)
         }
         Err(_) => Err("채보 서버에 연결하지 못했습니다. 서버 주소와 인터넷 연결을 확인하세요 (서버가 아직 외부 공개 전이면 같은 네트워크에서만 됩니다)".into()),
@@ -152,34 +188,74 @@ pub fn b64_decode(s: &str) -> Result<Vec<u8>, String> {
     Ok(out)
 }
 
-/// 서버 결과 → (트랙들, 빠르기). events 의 (time, global_subbeat) 로 박 격자를 만들어 16분음표 칸에 맞춘다
-/// (분기당 subbeat 4개, 앞에 두 박 여유). 8600 시험의 ss2_to_grid.py 와 같은 방식.
-pub fn result_to_parts(res: &Value) -> Result<(Vec<Part>, f64), String> {
-    let bpm = res
-        .get("bpm")
-        .and_then(|v| v.as_f64())
-        .or_else(|| {
-            let abc = res.get("abc")?.as_str()?;
-            let i = abc.find("Q:1/4=")?;
-            abc[i + 6..].split(|c: char| !c.is_ascii_digit()).next()?.parse::<f64>().ok()
-        })
-        .unwrap_or(120.0)
-        .clamp(30.0, 300.0);
-    let mut pts: Vec<(f64, f64)> = res
-        .get("events")
-        .and_then(|e| e.as_array())
-        .map(|a| {
-            a.iter()
-                .filter_map(|e| Some((e.get("time")?.as_f64()?, e.get("global_subbeat")?.as_f64()?)))
-                .collect()
-        })
-        .unwrap_or_default();
-    pts.sort_by(|a, b| a.0.total_cmp(&b.0));
-    pts.dedup_by(|a, b| (a.0 - b.0).abs() < 1e-9);
-    if pts.len() < 2 {
-        return Err("채보 결과에 박 정보가 없습니다".into());
+/// 서버 결과의 박 격자: 초 → 16분음표 칸(subbeat, 분기당 4개). 결과 MIDI 는 빠르기를 고정하고
+/// 첫 마디 첫 박이 마디선에 오도록 앞에 여유(lead)를 둔다.
+pub struct Grid {
+    pts: Vec<(f64, f64)>,
+    /// 정수로 맞춘 빠르기 (MIDI 에 적는 값과 같아야 칸이 어긋나지 않는다)
+    pub bpm: f64,
+    lead: f64,
+    pub beats_per_bar: usize,
+}
+
+const SB_PER_Q: f64 = 4.0;
+
+impl Grid {
+    pub fn from_result(res: &Value) -> Result<Grid, String> {
+        let bpm = res
+            .get("bpm")
+            .and_then(|v| v.as_f64())
+            .or_else(|| {
+                let abc = res.get("abc")?.as_str()?;
+                let i = abc.find("Q:1/4=")?;
+                abc[i + 6..].split(|c: char| !c.is_ascii_digit()).next()?.parse::<f64>().ok()
+            })
+            .unwrap_or(120.0)
+            .clamp(30.0, 300.0)
+            .round();
+        let ev: Vec<&Value> = res.get("events").and_then(|e| e.as_array()).map(|a| a.iter().collect()).unwrap_or_default();
+        let mut pts: Vec<(f64, f64)> = ev.iter().filter_map(|e| Some((e.get("time")?.as_f64()?, e.get("global_subbeat")?.as_f64()?))).collect();
+        pts.sort_by(|a, b| a.0.total_cmp(&b.0));
+        pts.dedup_by(|a, b| (a.0 - b.0).abs() < 1e-9);
+        if pts.len() < 2 {
+            return Err("채보 결과에 박 정보가 없습니다".into());
+        }
+        // 박자표와 첫 마디 첫 박: rhythm 값의 meter, eighth_position(마디 안 8분 자리, 0 = 마디 첫 박)
+        let rhythm = |e: &&Value| e.get("values").and_then(|v| v.get("rhythm")).cloned();
+        let meter = ev.iter().filter_map(rhythm).find_map(|r| {
+            let m = r.get("meter")?.as_array()?;
+            Some((m.first()?.as_u64()? as usize, m.get(1)?.as_u64()? as usize))
+        });
+        let beats_per_bar = match meter {
+            Some((n, 4)) if (2..=7).contains(&n) => n,
+            _ => 4,
+        };
+        let bar = beats_per_bar as f64 * SB_PER_Q;
+        // 8분 자리가 0 으로 돌아온 칸 = 마디 첫 박. 그 칸이 마디선(bar 의 배수)에 오게 lead 를 고른다
+        let mut downbeat = None;
+        let mut prev_pos: Option<u64> = None;
+        for e in &ev {
+            let (Some(r), Some(sb)) = (rhythm(e), e.get("global_subbeat").and_then(|v| v.as_f64())) else { continue };
+            let Some(pos) = r.get("eighth_position").and_then(|v| v.as_u64()) else { continue };
+            if pos == 0 && prev_pos.is_some_and(|p| p > 0) {
+                downbeat = Some(sb);
+                break;
+            }
+            prev_pos = Some(pos);
+        }
+        let lead = match downbeat {
+            Some(d) => {
+                let r = bar - d.rem_euclid(bar);
+                if r < 1.0 { bar } else { r }
+            }
+            None => 2.0 * SB_PER_Q,
+        };
+        Ok(Grid { pts, bpm, lead, beats_per_bar })
     }
-    let to_sb = |t: f64| -> f64 {
+
+    /// 초 → subbeat (사이는 선형으로, 바깥은 끝 두 점의 기울기로)
+    fn to_sb(&self, t: f64) -> f64 {
+        let pts = &self.pts;
         let n = pts.len();
         if t <= pts[0].0 {
             let k = (pts[1].1 - pts[0].1) / (pts[1].0 - pts[0].0).max(1e-9);
@@ -192,21 +268,39 @@ pub fn result_to_parts(res: &Value) -> Result<(Vec<Part>, f64), String> {
         let i = pts.partition_point(|p| p.0 <= t);
         let (a, b) = (pts[i - 1], pts[i]);
         a.1 + (t - a.0) / (b.0 - a.0).max(1e-9) * (b.1 - a.1)
-    };
+    }
+
+    /// 16분음표 한 칸의 길이(초, 결과 MIDI 에서)
+    pub fn q(&self) -> f64 {
+        60.0 / self.bpm / SB_PER_Q
+    }
+
+    /// 원음의 초 → 결과 MIDI 의 초 (16분음표 칸에 맞춤)
+    pub fn snap(&self, t: f64) -> f64 {
+        (self.to_sb(t).round() + self.lead) * self.q()
+    }
+
+    /// 한 마디 길이(초, 결과 MIDI 에서)
+    pub fn bar(&self) -> f64 {
+        self.beats_per_bar as f64 * SB_PER_Q * self.q()
+    }
+}
+
+/// 서버 결과 → (트랙들, 박 격자). 결과 MIDI 의 음을 16분음표 칸에 맞춘다. 8600 시험의 ss2_to_grid.py 와 같은 방식.
+pub fn result_to_parts(res: &Value) -> Result<(Vec<Part>, Grid), String> {
+    let grid = Grid::from_result(res)?;
     let mid = b64_decode(res.get("transcription_mid_b64").and_then(|v| v.as_str()).ok_or("채보 결과에 MIDI가 없습니다")?)?;
     let song = crate::midi_io::read_midi_bytes(&mid, false, false).map_err(|e| format!("채보 결과 MIDI를 읽지 못했습니다: {}", e))?;
     let ms = crate::midi_io::unit_to_ms(&song.tempos);
-    const SB_PER_Q: f64 = 4.0;
-    let q = 60.0 / bpm / SB_PER_Q;
-    let lead = 2.0 * SB_PER_Q;
+    let q = grid.q();
     let mut melody = Part { name: "Melody".into(), program: 73, ..Default::default() };
     let mut chords = Part { name: "Chords".into(), program: 0, ..Default::default() };
     for tr in &song.tracks {
         let is_chord = tr.name.to_lowercase().starts_with("chord");
         for n in &tr.notes {
-            let s = to_sb(ms(n.start) / 1000.0).round();
-            let e = to_sb(ms(n.end) / 1000.0).round().max(s + 1.0);
-            let a = ANote { start: (s + lead) * q, end: (e + lead) * q, pitch: n.pitch.clamp(0, 127) as u8, vel: (n.vel as i64).clamp(1, 127) as u8 };
+            let s = grid.snap(ms(n.start) / 1000.0);
+            let e = grid.snap(ms(n.end) / 1000.0).max(s + q);
+            let a = ANote { start: s, end: e, pitch: n.pitch.clamp(0, 127) as u8, vel: (n.vel as i64).clamp(1, 127) as u8 };
             if is_chord { chords.notes.push(a) } else { melody.notes.push(a) }
         }
     }
@@ -215,11 +309,11 @@ pub fn result_to_parts(res: &Value) -> Result<(Vec<Part>, f64), String> {
     if melody.notes.is_empty() && chords.notes.is_empty() {
         return Err("채보 결과에 음이 없습니다".into());
     }
-    Ok((vec![melody, chords], bpm))
+    Ok((vec![melody, chords], grid))
 }
 
-/// 링크나 음원 파일을 서버에 보내 결과 MIDI(SMF) 를 받는다
-pub fn transcribe(path_or_url: &str, prog: Option<&Arc<Progress>>, log: Log) -> Result<Vec<u8>, String> {
+/// 링크나 음원 파일을 서버에 보내 차례를 기다렸다가 결과(JSON)를 받는다
+fn submit_and_wait(path_or_url: &str, prog: Option<&Arc<Progress>>, log: Log) -> Result<Value, String> {
     let base = server_url();
     if base.is_empty() {
         return Err("고품질 채보 서버 주소가 없습니다".into());
@@ -255,7 +349,7 @@ pub fn transcribe(path_or_url: &str, prog: Option<&Arc<Progress>>, log: Log) -> 
         }
     };
     let created = if crate::audio_yt::is_link(path_or_url) {
-        send(ag.post(&format!("{}/api/v1/jobs", base)).set("X-Client-Id", &cid).send_json(json!({ "url": path_or_url.trim() })))?
+        send(call_retry(|| ag.post(&format!("{}/api/v1/jobs", base)).set("X-Client-Id", &cid).send_json(json!({ "url": path_or_url.trim() })), prog, false))?
     } else {
         say("음원을 줄여서 보내는 중 (24kHz 모노)");
         let bytes = compact_wav(path_or_url)?;
@@ -266,7 +360,7 @@ pub fn transcribe(path_or_url: &str, prog: Option<&Arc<Progress>>, log: Log) -> 
         let name = format!("{}.wav", stem);
         // 헤더에는 ASCII 만: 이름은 퍼센트 인코딩
         let enc: String = name.bytes().map(|b| if b.is_ascii_alphanumeric() || b".-_".contains(&b) { (b as char).to_string() } else { format!("%{:02X}", b) }).collect();
-        send(ag.post(&format!("{}/api/v1/jobs", base)).set("Content-Type", "audio/wav").set("X-Filename", &enc).set("X-Client-Id", &cid).send_bytes(&bytes))?
+        send(call_retry(|| ag.post(&format!("{}/api/v1/jobs", base)).set("Content-Type", "audio/wav").set("X-Filename", &enc).set("X-Client-Id", &cid).send_bytes(&bytes), prog, false))?
     };
     if let Some(n) = created.get("remaining_today").and_then(|v| v.as_i64()) {
         say(&format!("오늘 남은 고품질 채보 횟수: {}번 (한국 시간 자정에 다시 채워져요)", n));
@@ -276,7 +370,6 @@ pub fn transcribe(path_or_url: &str, prog: Option<&Arc<Progress>>, log: Log) -> 
         let _ = ag.delete(&format!("{}/api/v1/jobs/{}", base, id)).call();
     };
     let started = std::time::Instant::now();
-    let mut first_eta: Option<f64> = None;
     loop {
         if let Some(p) = prog {
             if p.is_cancelled() {
@@ -284,7 +377,7 @@ pub fn transcribe(path_or_url: &str, prog: Option<&Arc<Progress>>, log: Log) -> 
                 return Err("취소했습니다".into());
             }
         }
-        let st = read_json(ag.get(&format!("{}/api/v1/jobs/{}", base, id)).call())?;
+        let st = read_json(call_retry(|| ag.get(&format!("{}/api/v1/jobs/{}", base, id)).call(), prog, true))?;
         let state = st.get("state").and_then(|v| v.as_str()).unwrap_or("");
         let pos = st.get("position").and_then(|v| v.as_i64()).unwrap_or(0);
         let eta = st.get("eta_sec").and_then(|v| v.as_f64()).unwrap_or(0.0);
@@ -294,9 +387,7 @@ pub fn transcribe(path_or_url: &str, prog: Option<&Arc<Progress>>, log: Log) -> 
                 return Err(st.get("error").and_then(|v| v.as_str()).unwrap_or("채보 서버에서 처리하지 못했습니다").to_string());
             }
             _ => {
-                let first = *first_eta.get_or_insert(eta.max(1.0));
                 let frac = (started.elapsed().as_secs_f64() / (started.elapsed().as_secs_f64() + eta).max(1.0)).min(0.99);
-                let _ = first;
                 let msg = if pos > 0 {
                     format!("고품질 채보 대기 {}번째 · 약 {}분 남음", pos, (eta / 60.0).ceil() as i64)
                 } else {
@@ -321,13 +412,174 @@ pub fn transcribe(path_or_url: &str, prog: Option<&Arc<Progress>>, log: Log) -> 
             return Err("채보 서버가 3시간 안에 끝내지 못했습니다".into());
         }
     }
-    let res = read_json(ag.get(&format!("{}/api/v1/jobs/{}/result", base, id)).call())?;
-    let (parts, bpm) = result_to_parts(&res)?;
-    let n: usize = parts.iter().map(|p| p.notes.len()).sum();
-    say(&format!("고품질 채보 결과 받음 (음 {}개, 빠르기 {})", n, bpm.round()));
-    Ok(crate::audio::parts_to_smf(&parts, bpm.round(), 4))
+    read_json(call_retry(|| ag.get(&format!("{}/api/v1/jobs/{}/result", base, id)).call(), prog, true))
 }
 
+/// 링크나 음원 파일을 서버에 보내 결과 MIDI(SMF) 를 받는다 (멜로디·코드, 한 사람 악보용)
+pub fn transcribe(path_or_url: &str, prog: Option<&Arc<Progress>>, log: Log) -> Result<Vec<u8>, String> {
+    let res = submit_and_wait(path_or_url, prog, log)?;
+    let (parts, grid) = result_to_parts(&res)?;
+    let n: usize = parts.iter().map(|p| p.notes.len()).sum();
+    if let Some(l) = log {
+        l(&format!("고품질 채보 결과 받음 (음 {}개, 빠르기 {})", n, grid.bpm));
+    }
+    Ok(crate::audio::parts_to_smf(&parts, grid.bpm, grid.beats_per_bar))
+}
+
+/// 코드는 길게 이어지면 악기 소리가 사라지므로 마디마다 다시 친다
+fn restrike_at_bars(notes: &[ANote], bar: f64) -> Vec<ANote> {
+    let mut out = Vec::with_capacity(notes.len());
+    for n in notes {
+        let mut s = n.start;
+        loop {
+            let next = ((s / bar + 1e-6).floor() + 1.0) * bar;
+            if next < n.end - 1e-6 {
+                out.push(ANote { start: s, end: next, ..*n });
+                s = next;
+            } else {
+                out.push(ANote { start: s, ..*n });
+                break;
+            }
+        }
+    }
+    out
+}
+
+/// 같은 때 시작하는 코드 음은 위에서 3개만 (네 음 코드의 맨 아래 음은 베이스가 맡으므로 빼서 한 사람 3파트에 들게)
+fn top_three(mut notes: Vec<ANote>, q: f64) -> Vec<ANote> {
+    notes.sort_by(|a, b| a.start.total_cmp(&b.start).then(b.pitch.cmp(&a.pitch)));
+    let mut out: Vec<ANote> = Vec::with_capacity(notes.len());
+    let mut i = 0;
+    while i < notes.len() {
+        let mut j = i;
+        while j < notes.len() && (notes[j].start - notes[i].start).abs() < q * 0.5 {
+            j += 1;
+        }
+        out.extend_from_slice(&notes[i..j.min(i + 3)]);
+        i = j;
+    }
+    out.sort_by(|a, b| a.start.total_cmp(&b.start).then(a.pitch.cmp(&b.pitch)));
+    out
+}
+
+/// 내 PC 에서 찾은 베이스·드럼을 서버 박 격자에 맞춘다. 같은 칸에 겹치는 음은 정리
+fn snap_backing(grid: &Grid, bass: &[ANote], hits: &[(f64, f64, u8)]) -> (Vec<ANote>, Vec<ANote>) {
+    let q = grid.q();
+    let mut b: Vec<ANote> = bass
+        .iter()
+        .map(|n| {
+            let s = grid.snap(n.start);
+            ANote { start: s, end: grid.snap(n.end).max(s + q), ..*n }
+        })
+        .filter(|n| n.start >= 0.0)
+        .collect();
+    b.sort_by(|x, y| x.start.total_cmp(&y.start));
+    // 한 줄로: 같은 칸에서 시작하면 낮은 음, 앞 음은 다음 음 시작에서 끊음
+    let mut line: Vec<ANote> = Vec::with_capacity(b.len());
+    for n in b {
+        if let Some(last) = line.last_mut() {
+            if (n.start - last.start).abs() < q * 0.5 {
+                if n.pitch < last.pitch {
+                    *last = n;
+                }
+                continue;
+            }
+            if last.end > n.start {
+                last.end = n.start;
+            }
+        }
+        line.push(n);
+    }
+    let mut d: Vec<ANote> = hits
+        .iter()
+        .map(|&(t, w, p)| {
+            let s = grid.snap(t);
+            ANote { start: s, end: s + q, pitch: p, vel: (40.0 + 87.0 * w).round().clamp(1.0, 127.0) as u8 }
+        })
+        .filter(|n| n.start >= 0.0)
+        .collect();
+    d.sort_by(|x, y| x.start.total_cmp(&y.start).then(x.pitch.cmp(&y.pitch)));
+    d.dedup_by(|a, b| (a.start - b.start).abs() < q * 0.5 && a.pitch == b.pitch);
+    (line, d)
+}
+
+/// 밴드 곡 고품질 합주: 서버(멜로디·코드)와 내 PC(베이스·드럼 나누기)를 동시에 돌려 악기별 트랙으로 합친다.
+/// path 는 내 PC 의 음원 파일 (링크는 부르는 쪽에서 먼저 받아 둔다). 서버에는 같은 파일을 보내 박이 맞게.
+pub fn transcribe_band(path: &str, prog: Option<&Arc<Progress>>, log: Log) -> Result<Vec<u8>, String> {
+    use crate::audio::AudioMode;
+    let say = |m: &str| {
+        if let Some(l) = log {
+            l(m);
+        }
+    };
+    crate::audio::ensure_files(AudioMode::ServerBand, prog, log)?;
+    let miss = crate::audio::missing_files(AudioMode::ServerBand);
+    if !miss.is_empty() {
+        return Err(format!("베이스·드럼 나누기에 필요한 파일이 없습니다: {}", miss.join(", ")));
+    }
+    // 내 PC 몫은 따로 진행 표시를 두고(화면에는 서버 대기 상황을 보여 줌), 취소는 넘겨준다
+    let local_prog = Progress::new(&["베이스·드럼"], None);
+    let (server, local) = std::thread::scope(|s| {
+        let lp = local_prog.clone();
+        let h = s.spawn(move || crate::audio::band_backing(path, Some(&lp), log));
+        let server = submit_and_wait(path, prog, log);
+        if server.is_err() {
+            local_prog.cancel();
+        }
+        while !h.is_finished() {
+            if prog.is_some_and(|p| p.is_cancelled()) {
+                local_prog.cancel();
+            }
+            if let Some(p) = prog {
+                p.set(Some(0.99), Some("베이스·드럼 나누는 중 (내 PC)"));
+            }
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        let local = h.join().unwrap_or_else(|_| Err("내 PC에서 베이스·드럼을 나누다 멈췄습니다".into()));
+        (server, local)
+    });
+    let res = server?;
+    let (parts, grid) = result_to_parts(&res)?;
+    let mut parts = parts.into_iter();
+    let mut melody = parts.next().unwrap_or_default();
+    let mut chords = parts.next().unwrap_or_default();
+    // 이름은 합주의 악기 고르기(instrument_for_track)가 읽는다
+    melody.name = "Vocal (flute)".into();
+    chords.name = "Piano (chords)".into();
+    chords.notes = top_three(restrike_at_bars(&chords.notes, grid.bar()), grid.q());
+    let mut out = vec![melody, chords];
+    match local {
+        Ok((bass, hits, bass_share, drum_share)) => {
+            let (bass, drums) = snap_backing(&grid, &bass, &hits);
+            // 확실히 들리는 것만 (원곡 악기 유지와 같은 기준)
+            if bass.len() >= 30 && bass_share >= 0.03 {
+                say(&format!("베이스: 음 {}개", bass.len()));
+                out.push(Part { name: "Bass".into(), program: 33, notes: bass, pedals: vec![], drum: false });
+            } else {
+                say(&format!("베이스: 소리가 작거나 음이 적어 뺌 (크기 {:.0}%)", bass_share * 100.0));
+            }
+            if drums.len() >= 16 && drum_share >= 0.03 {
+                say(&format!("드럼: 타격 {}개", drums.len()));
+                out.push(Part { name: "Drums".into(), program: 0, notes: drums, pedals: vec![], drum: true });
+            } else {
+                say(&format!("드럼: 소리가 작거나 타격이 적어 뺌 (크기 {:.0}%)", drum_share * 100.0));
+            }
+        }
+        Err(e) => {
+            if prog.is_some_and(|p| p.is_cancelled()) {
+                return Err("취소했습니다".into());
+            }
+            say(&format!("베이스·드럼은 건너뜀: {}", e));
+        }
+    }
+    let n: usize = out.iter().map(|p| p.notes.len()).sum();
+    say(&format!("밴드 곡 고품질 합주: 트랙 {}개, 음 {}개, 빠르기 {}", out.len(), n, grid.bpm));
+    let smf = crate::audio::parts_to_smf(&out, grid.bpm, grid.beats_per_bar);
+    if let Some(p) = std::env::var_os("MABIMML_AUDIO_DUMP") {
+        let _ = std::fs::write(p, &smf);
+    }
+    Ok(smf)
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -337,6 +589,16 @@ mod tests {
         assert_eq!(b64_decode("TWFu").unwrap(), b"Man");
         assert_eq!(b64_decode("TWE=").unwrap(), b"Ma");
         assert_eq!(b64_decode("TQ==").unwrap(), b"M");
+    }
+
+    #[test]
+    fn band_chords() {
+        let n = |s: f64, e: f64, p: u8| ANote { start: s, end: e, pitch: p, vel: 80 };
+        // 마디(2초)를 넘는 코드는 마디마다 다시 치고, 네 음이면 위 세 음만
+        let r = restrike_at_bars(&[n(1.0, 5.0, 60)], 2.0);
+        assert_eq!(r.iter().map(|x| (x.start, x.end)).collect::<Vec<_>>(), vec![(1.0, 2.0), (2.0, 4.0), (4.0, 5.0)]);
+        let t = top_three(vec![n(0.0, 1.0, 48), n(0.0, 1.0, 60), n(0.0, 1.0, 64), n(0.0, 1.0, 67), n(1.0, 2.0, 50)], 0.125);
+        assert_eq!(t.iter().map(|x| x.pitch).collect::<Vec<_>>(), vec![60, 64, 67, 50]);
     }
 
     #[test]
@@ -362,8 +624,8 @@ mod tests {
             s
         };
         let res = json!({"bpm": 120, "events": [{"time": 0.0, "global_subbeat": 0}, {"time": 4.0, "global_subbeat": 32}], "transcription_mid_b64": enc});
-        let (parts, bpm) = result_to_parts(&res).unwrap();
-        assert_eq!(bpm, 120.0);
+        let (parts, grid) = result_to_parts(&res).unwrap();
+        assert_eq!(grid.bpm, 120.0);
         assert_eq!(parts[0].notes.len(), 1);
         assert!((parts[0].notes[0].start - 2.0).abs() < 1e-6, "{}", parts[0].notes[0].start);
         assert_eq!(parts[1].notes.len(), 1);

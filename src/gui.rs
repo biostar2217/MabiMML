@@ -987,6 +987,17 @@ impl App {
             if song.omr_reused { "  (기존 인식 결과 사용)" } else if omr { "  (악보 인식 완료)" } else { "" }
         );
         self.path = path.to_string();
+        if self.player.is_playing() {
+            self.player.stop();
+        }
+        self.result = None;
+        self.score_texts.clear();
+        self.warnings.clear();
+        self.edit_sel = None;
+        self.edit_undo.clear();
+        self.mml_mark = None;
+        self.ai_undo_texts = None;
+        self.ai_undo_scores = None;
         self.roles = song.tracks.iter().map(|t| if t.notes.is_empty() { "제외".into() } else { "자동".into() }).collect();
         self.song = Some(song);
         self.status.clear();
@@ -1006,6 +1017,10 @@ impl App {
     }
 
     fn paste_text(&mut self, text: &str) {
+        if self.loading.is_some() {
+            self.info("안내", "파일을 불러오는 중이에요. 끝난 뒤 다시 붙여 넣어 주세요");
+            return;
+        }
         if !is_mml_text(text) {
             self.info("안내", "클립보드에 MML이 없습니다. MML을 복사한 뒤 눌러 주세요");
             return;
@@ -2448,10 +2463,12 @@ impl App {
                     .save_file()
                     .map(|p| crate::pyfmt::write_text(&p, m.text() + "\n").map(|_| p));
                 let n = m.sheets.len();
+                let edited = self.result.as_ref().is_some_and(|r| r.scores.iter().zip(self.score_texts.iter()).any(|(s, t)| s.clipboard() != t.trim()));
+                let warn = if edited { " · 모바일용은 원곡에서 새로 만들어서 악보에서 고친 내용은 들어가지 않았어요" } else { "" };
                 self.status = match saved {
-                    Some(Ok(p)) => format!("모바일용 {}장: 첫 장을 클립보드에 복사했고 전체는 {} 에 저장했습니다", n, p.display()),
-                    Some(Err(e)) => format!("모바일용 첫 장은 복사했지만 저장하지 못했습니다: {}", e),
-                    None => format!("모바일용 {}장 중 첫 장을 클립보드에 복사했습니다", n),
+                    Some(Ok(p)) => format!("모바일용 {}장: 첫 장을 클립보드에 복사했고 전체는 {} 에 저장했습니다{}", n, p.display(), warn),
+                    Some(Err(e)) => format!("모바일용 첫 장은 복사했지만 저장하지 못했습니다: {}{}", e, warn),
+                    None => format!("모바일용 {}장 중 첫 장을 클립보드에 복사했습니다{}", n, warn),
                 };
             }
             Err(e) => self.error("모바일용 내보내기 실패", &e.to_string()),
@@ -3408,7 +3425,7 @@ impl App {
                     ui.close_menu();
                 }
                 ui.separator();
-                if ui.button("모바일용 저장…").on_hover_text("한 사람 6파트, 파트마다 2400자, 빈틈 메우기로 바꿔 저장합니다. 첫 장은 클립보드에 복사").clicked() {
+                if ui.button("모바일용 저장…").on_hover_text("한 사람 6파트, 파트마다 2400자, 빈틈 메우기로 원곡에서 새로 만들어 저장합니다 (악보에서 고친 내용은 들어가지 않음). 첫 장은 클립보드에 복사").clicked() {
                     let ctx = ui.ctx().clone();
                     self.mobile_export(&ctx);
                     ui.close_menu();
@@ -4017,7 +4034,7 @@ impl App {
         self.quality_chosen();
         self.other.volume = VOLUME_LABELS[2].0.into();
         match self.audio_mode {
-            crate::audio::AudioMode::SongInst => {
+            crate::audio::AudioMode::SongInst | crate::audio::AudioMode::ServerBand => {
                 self.saved.ensemble = true;
                 self.saved.ensemble_by = ENSEMBLE_BY[1].into();
                 self.saved.drums = true;
@@ -4069,8 +4086,9 @@ impl App {
             ui.label(RichText::new("2. 채보 방식").font(theme::bold(13.0)).color(p.wine));
             use crate::audio::AudioMode as M;
             // 곡 종류부터 고르게 (이름 · 어디서 · 설명)
-            let rows: [(M, &str, &str); 5] = [
-                (M::Server, "노래 곡 · 고품질 (서버, 추천)", "멜로디·코드 악보를 깔끔하게 만들어요 · 하루 10곡 · 차례를 기다릴 수 있어요"),
+            let rows: [(M, &str, &str); 6] = [
+                (M::Server, "노래 곡 · 고품질 (서버, 추천)", "멜로디·코드 악보를 깔끔하게 만들어요 · 하루 10곡 · 6분까지 · 차례를 기다릴 수 있어요"),
+                (M::ServerBand, "밴드 곡 · 고품질 합주 (서버 + 내 PC)", "멜로디·코드는 서버, 베이스·드럼은 내 PC에서 나눠 악기별 합주로 · 하루 10곡에 같이 세요"),
                 (M::Song, "노래 곡 · 한 사람 악보 (내 PC)", "보컬은 멜로디, 반주는 화음, 베이스 (한 사람 3파트)"),
                 (M::SongInst, "밴드 곡 · 악기별 합주 (내 PC)", "보컬·기타·피아노·베이스·드럼을 악기별 합주로 (확실히 들리는 악기만)"),
                 (M::Piano, "피아노 곡 (내 PC)", "피아노 전용 모델이라 가장 정확해요"),

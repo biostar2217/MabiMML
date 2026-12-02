@@ -219,7 +219,9 @@ pub fn read_midi_bytes(data0: &[u8], pedal: bool, expression: bool) -> Result<So
                 if expression {
                     let v = *cc_volume.get(&ch).unwrap_or(&100) as f64;
                     let e = *cc_expr.get(&ch).unwrap_or(&127) as f64;
-                    vel = py_round(d2 as f64 * v / 100.0 * e / 127.0).clamp(1, 127) as f64;
+                    // CC7·CC11(익스프레션)은 소리 세기를 제곱 곡선으로 바꾸므로 그대로 곱하면 데크레센도가 지나치게 작아진다 → 제곱근으로 누그러뜨림
+                    let k = ((v / 100.0) * (e / 127.0)).max(0.0).sqrt();
+                    vel = py_round(d2 as f64 * k).clamp(1, 127) as f64;
                 }
                 open_notes.entry((ch, d1)).or_default().push_back((tick, vel));
             } else if kind == 0x80 || (kind == 0x90 && d2 == 0) {

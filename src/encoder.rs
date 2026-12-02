@@ -125,6 +125,10 @@ fn octave_text(cur: i64, target: i64) -> String {
     }
 }
 
+/// 셈여림으로 낮출 수 있는 폭 (파트 보통 볼륨에서 몇 단계까지) 과 가장 낮은 볼륨
+pub const MAX_DYNAMIC_DROP: i64 = 4;
+pub const MIN_DYNAMIC_VOLUME: i64 = 3;
+
 pub fn vel_to_volume(vel: f64) -> i64 {
     py_round(vel / 127.0 * 15.0).clamp(1, 15)
 }
@@ -345,6 +349,15 @@ pub fn encode_part(
             }
         }
     }
+    // 셈여림 바닥: 데크레센도 등으로 세기가 크게 떨어져도 이 파트의 보통 볼륨(가운데 값)보다 4 넘게는 낮추지 않는다
+    // (게임에서는 v 가 조금만 내려가도 소리가 많이 작아져, 원곡보다 지나치게 작게 들린다는 제보 12-02)
+    let vol_floor = if volume_mode == VolumeMode::Dynamic {
+        let mut vs: Vec<i64> = events.iter().filter(|e| e.kind == EvKind::Note && !e.cont && e.vel > 0.0).map(|e| vel_to_volume(e.vel)).collect();
+        vs.sort();
+        vs.get(vs.len() / 2).map(|&m| (m - MAX_DYNAMIC_DROP).max(MIN_DYNAMIC_VOLUME).min(m)).unwrap_or(1)
+    } else {
+        1
+    };
     // 1) 음높이/볼륨 앞 토큰
     let mut pre: Vec<String> = Vec::with_capacity(events.len());
     let mut octave_at: Vec<i64> = vec![0; events.len()];
@@ -367,7 +380,7 @@ pub fn encode_part(
                 }
                 volume = 0;
             } else if volume_mode == VolumeMode::Dynamic {
-                let want = clip_volume(vel_to_volume(ev.vel) + volume_offset, style.max_volume);
+                let want = clip_volume(vel_to_volume(ev.vel).max(vol_floor) + volume_offset, style.max_volume);
                 if (first_note && want != volume) || volume == 0 || (want - volume).abs() >= volume_threshold {
                     toks += &format!("v{}", want);
                     volume = want;

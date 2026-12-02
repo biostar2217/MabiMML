@@ -1,7 +1,7 @@
 //! 변환 파이프라인: 파일 -> 파트 배정 -> 양자화 -> 성부 분리 -> MML -> 랭크 맞춤.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use crate::mml_split::frac_f64;
@@ -91,6 +91,7 @@ pub const ONE_PART_INSTRUMENTS: [&str; 1] = ["실로폰"];
 pub const DRUM_KIT: &str = "드럼 세트";
 
 pub fn instrument_range(name: &str) -> Option<(i64, i64)> {
+    let name = canon_instrument(name);
     INSTRUMENT_RANGES.iter().find(|r| r.0 == name).map(|r| (r.1, r.2))
 }
 
@@ -101,11 +102,18 @@ pub fn is_one_part(name: &str) -> bool {
 const LOW_LIMIT_INSTRUMENTS: [&str; 10] =
     [INSTRUMENT_DEFAULT, "류트", "우쿨렐레", "만돌린", "10주년 류트", "10주년 우쿨렐레", "10주년 만돌린", "축제 류트", "축제 우쿨렐레", "축제 만돌린"];
 
+/// 악기표 이름으로: 같은 악기의 다른 표기('플루트')도 받아 준다
+fn canon_instrument(name: &str) -> &str {
+    if name == "플루트" { "플룻" } else { name }
+}
+
 pub fn instrument_shift(name: &str) -> i64 {
+    let name = canon_instrument(name);
     INSTRUMENTS.iter().find(|i| i.0 == name).map(|i| i.1).unwrap_or(0)
 }
 
 pub fn preview_program(name: &str) -> i64 {
+    let name = canon_instrument(name);
     INSTRUMENTS.iter().find(|i| i.0 == name).map(|i| i.2).unwrap_or(0)
 }
 
@@ -187,13 +195,24 @@ fn read_xml_files(files: &[String]) -> Res<Song> {
 }
 
 pub fn load_song(path: &str, o: &LoadOpts) -> Res<Song> {
-    // 고품질(서버): 링크·음원을 채보 서버로 (링크는 서버가 받음)
-    if o.audio_mode == crate::audio::AudioMode::Server && (crate::audio_yt::is_link(path) || crate::audio::is_audio_ext(&omr::ext_of(path))) {
+    // 고품질(서버): 음원을 채보 서버로. 링크는 아래에서 먼저 내 PC에 받아 길이(6분)를 확인한 뒤 그 파일을 보낸다
+    if o.audio_mode == crate::audio::AudioMode::Server && crate::audio::is_audio_ext(&omr::ext_of(path)) {
         let smf = crate::audio_server::transcribe(path, o.progress.as_ref(), o.log).map_err(|e| {
             if o.progress.as_ref().is_some_and(|p| p.is_cancelled()) { ConvError::Cancelled } else { ConvError::Msg(e) }
         })?;
         let mut song = crate::midi_io::read_midi_bytes(&smf, o.pedal, o.expression)?;
-        if song.title.is_empty() && !crate::audio_yt::is_link(path) {
+        if song.title.is_empty() {
+            song.title = Path::new(path).file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+        }
+        return Ok(song);
+    }
+    // 밴드 곡 고품질 합주: 서버(멜로디·코드) + 내 PC(베이스·드럼). 같은 소리를 써야 박이 맞으므로 링크는 먼저 받아 그 파일을 서버에도 보낸다
+    if o.audio_mode == crate::audio::AudioMode::ServerBand && crate::audio::is_audio_ext(&omr::ext_of(path)) {
+        let smf = crate::audio_server::transcribe_band(path, o.progress.as_ref(), o.log).map_err(|e| {
+            if o.progress.as_ref().is_some_and(|p| p.is_cancelled()) { ConvError::Cancelled } else { ConvError::Msg(e) }
+        })?;
+        let mut song = crate::midi_io::read_midi_bytes(&smf, o.pedal, o.expression)?;
+        if song.title.is_empty() {
             song.title = Path::new(path).file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
         }
         return Ok(song);
@@ -2070,7 +2089,8 @@ pub fn instrument_for_track(t: &Track) -> &'static str {
         return "휘슬";
     }
     if has(&["flute", "플루트", "플룻", "flöte", "flauto", "fl."]) {
-        return "플루트";
+        // 악기표 이름("플룻")과 같아야 미리듣기 음색·음역을 찾는다 (예전엔 "플루트"라 피아노 소리로 났음)
+        return "플룻";
     }
     if has(&["recorder", "리코더", "ocarina", "오카리나", "pan flute", "panflute", "shakuhachi"]) {
         return "론카도라";
@@ -2106,7 +2126,7 @@ pub fn instrument_for_track(t: &Track) -> &'static str {
         56 | 59 | 61..=69 | 71 | 109 | 111 => "샬루모",
         57 | 58 | 60 | 70 => "튜바",
         72 | 78 => "휘슬",
-        73 | 76 => "플루트",
+        73 | 76 => "플룻",
         74 | 75 | 77 | 79 => "론카도라",
         104 | 105 => "만돌린",
         106 | 107 => "가야금",
@@ -2718,15 +2738,9 @@ pub fn scores_to_notes(scores: &[Score]) -> Res<(Vec<Vec<Note>>, Vec<(f64, f64)>
 /// 악보를 이름_악보01.txt ... 로 한 장씩, 이름_전체.txt 로 한꺼번에 저장한다.
 pub fn write_split(result: &ConvResult, folder: &str, name: &str) -> Res<Vec<String>> {
     std::fs::create_dir_all(folder).map_err(msg)?;
-    let pat = regex::Regex::new(&format!(r"^{}_악보[0-9][0-9]\.txt$", regex::escape(name))).unwrap();
-    if let Ok(rd) = std::fs::read_dir(folder) {
-        for e in rd.flatten() {
-            if pat.is_match(&e.file_name().to_string_lossy()) {
-                let _ = std::fs::remove_file(e.path());
-            }
-        }
-    }
-    let mut paths = Vec::new();
+    // 새 파일을 모두 먼저 '.tmp' 로 써 두고, 다 써진 뒤에만 옛 장 파일을 지우고 바꿔 넣는다
+    // (예전엔 옛 파일부터 지워서, 쓰다 실패하면 이전 완성본까지 사라졌음)
+    let mut files: Vec<(PathBuf, String)> = Vec::new();
     for (i, s) in result.scores.iter().enumerate() {
         let (k, total) = result.sheet_number(i);
         let path = Path::new(folder).join(format!("{}_악보{:02}.txt", name, i + 1));
@@ -2742,16 +2756,34 @@ pub fn write_split(result: &ConvResult, folder: &str, name: &str) -> Res<Vec<Str
             (p, true) => format!("합주자 {} ", p),
             (p, false) => format!("합주자 {} ({}) ", p, s.instrument),
         };
-        let body = format!("// {}악보 {}/{} 글자 수: {}\n{}\n", who, k, total, parts.join(" / "), s.clipboard());
-        crate::pyfmt::write_text(&path, body).map_err(msg)?;
-        paths.push(path.to_string_lossy().into_owned());
+        files.push((path, format!("// {}악보 {}/{} 글자 수: {}\n{}\n", who, k, total, parts.join(" / "), s.clipboard())));
     }
-    let path = Path::new(folder).join(format!("{}_전체.txt", name));
-    crate::pyfmt::write_text(&path, result.text() + "\n").map_err(msg)?;
-    paths.push(path.to_string_lossy().into_owned());
+    files.push((Path::new(folder).join(format!("{}_전체.txt", name)), result.text() + "\n"));
+    let tmp_of = |p: &Path| PathBuf::from(format!("{}.tmp", p.to_string_lossy()));
+    for (i, (p, body)) in files.iter().enumerate() {
+        if let Err(e) = crate::pyfmt::write_text(&tmp_of(p), body.clone()) {
+            for (q, _) in &files[..=i] {
+                let _ = std::fs::remove_file(tmp_of(q));
+            }
+            return Err(msg(e));
+        }
+    }
+    // 이번 결과에 없는 옛 장 파일(장 수가 줄었을 때, 세 자리 번호 포함)만 지운다
+    let pat = regex::Regex::new(&format!(r"^{}_악보[0-9]{{2,}}\.txt$", regex::escape(name))).unwrap();
+    if let Ok(rd) = std::fs::read_dir(folder) {
+        for e in rd.flatten() {
+            if pat.is_match(&e.file_name().to_string_lossy()) && !files.iter().any(|(p, _)| p.file_name() == Some(e.file_name().as_os_str())) {
+                let _ = std::fs::remove_file(e.path());
+            }
+        }
+    }
+    let mut paths = Vec::new();
+    for (p, _) in &files {
+        std::fs::rename(tmp_of(p), p).map_err(msg)?;
+        paths.push(p.to_string_lossy().into_owned());
+    }
     Ok(paths)
 }
-
 /// shift: 게임에서 실제로 나는 높이로 들려주기 위해 더할 반음. program: 모든 파트에 쓸 GM 악기 번호.
 /// program 이 0보다 작으면 악보마다 적힌 연주 악기(악기별 합주) 소리로, 합주자마다 트랙 하나씩 만든다.
 pub fn preview_midi(scores: &[Score], shift: i64, program: i64, flat_tempo: bool) -> Res<(Vec<u8>, usize)> {

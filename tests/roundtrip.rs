@@ -168,10 +168,11 @@ fn midi_cc_and_pedal() {
     write_raw_midi(&mp, trk);
     let s = read_midi(&mp, true, true).unwrap();
     let (a, b) = (&s.tracks[0].notes[0], &s.tracks[0].notes[1]);
-    assert_eq!((a.vel, a.end, a.key_end, b.key_end, b.vel), (64.0, 192.0, 96.0, 0.0, 127.0));
+    // CC7=50: 제곱근 곡선으로 누그러뜨림 → 127 × √0.5 ≈ 90 (예전엔 64로 데크레센도가 지나치게 작았음)
+    assert_eq!((a.vel, a.end, a.key_end, b.key_end, b.vel), (90.0, 192.0, 96.0, 0.0, 127.0));
     let r = convert_file(&mp, &Options { rank: "무제한".into(), ..opts() }).unwrap();
     assert_eq!(r.parts_notes[0].iter().map(|n| (n.start, n.end)).collect::<Vec<_>>(), vec![(0.0, 192.0), (192.0, 288.0)]);
-    assert_eq!(r.parts_notes[0].iter().map(|n| n.vel).collect::<Vec<_>>(), vec![64.0, 127.0]);
+    assert_eq!(r.parts_notes[0].iter().map(|n| n.vel).collect::<Vec<_>>(), vec![90.0, 127.0]);
     assert_eq!(read_midi(&mp, true, false).unwrap().tracks[0].notes[0].vel, 127.0);
 
     let mp = tmp("pedal.mid").to_string_lossy().into_owned();
@@ -181,7 +182,8 @@ fn midi_cc_and_pedal() {
     write_raw_midi(&mp, trk);
     let triples = |pedal: bool| {
         let s = read_midi(&mp, pedal, true).unwrap();
-        assert!(s.tracks[0].notes.iter().all(|n| n.vel == 80.0));
+        // CC7=80: 100 × √0.8 ≈ 89
+        assert!(s.tracks[0].notes.iter().all(|n| n.vel == 89.0));
         let mut v: Vec<(f64, f64, i64)> = s.tracks[0].notes.iter().map(|n| (n.start, n.end, n.pitch)).collect();
         v.sort_by(|a, b| a.partial_cmp(b).unwrap());
         v
@@ -278,7 +280,8 @@ fn lecture_rules() {
     assert!(one(loud.clone(), "", Options { part_volume: [-3, 0, 0], ..opts() }).scores[0].parts[0].starts_with("t120v12"));
     assert!(one(loud.clone(), "", Options { part_volume: [7, 0, 0], ..opts() }).scores[0].parts[0].starts_with("t120v15"));
     let quiet = one(vec![n(0.0, 96.0, 60, 127.0), n(96.0, 192.0, 62, 10.0)], "", Options { part_volume: [-7, 0, 0], ..opts() });
-    assert_eq!(quiet.scores[0].parts[0], "t120cv1d");
+    // 셈여림 바닥: 보통 볼륨(15)에서 4단계 아래(11)까지만 내려가고, 파트 음량 -7 → v4
+    assert_eq!(quiet.scores[0].parts[0], "t120cv4d");
     assert!(one(loud.clone(), "", Options { volume_mode: "fixed".into(), fixed_volume: 8, part_volume: [2, 0, 0], ..opts() }).scores[0].parts[0].starts_with("t120v10"));
 }
 
