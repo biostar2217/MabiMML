@@ -256,6 +256,11 @@ impl Progress {
         }
     }
 
+    /// 끝난 프로세스를 취소 목록에서 뺀다 (PID 가 다른 프로그램에 다시 쓰여도 죽이지 않게)
+    pub fn remove_process(&self, pid: u32) {
+        self.inner.lock().unwrap().pids.retain(|p| *p != pid);
+    }
+
     pub fn cancel(&self) {
         self.cancel_flag.store(true, Ordering::SeqCst);
         let pids = self.inner.lock().unwrap().pids.clone();

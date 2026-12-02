@@ -81,14 +81,14 @@ fn safe_name(s: &str) -> String {
     if t.is_empty() { "youtube".into() } else { t }
 }
 
-fn run_once(exe: &Path, url: &str, out_dir: &Path, prog: Option<&Arc<Progress>>, log: Log) -> Result<(String, PathBuf), String> {
+fn run_once(exe: &Path, url: &str, out_dir: &Path, prog: Option<&Arc<Progress>>, log: Log) -> Result<(String, String, PathBuf), String> {
     let mut cmd = Command::new(exe);
     cmd.arg(url)
         .args(["-f", "bestaudio[ext=m4a]/bestaudio[acodec^=mp4a]/best[ext=mp4]"])
-        .args(["--no-playlist", "--no-part", "--force-overwrites", "--newline", "--no-warnings", "--no-mtime", "--encoding", "utf-8"])
+        .args(["--no-playlist", "--playlist-items", "1", "--force-overwrites", "--newline", "--no-warnings", "--no-mtime", "--encoding", "utf-8"])
         .env("PYTHONIOENCODING", "utf-8")
         .env("PYTHONUTF8", "1")
-        .args(["--no-simulate", "--print", "after_move:%(title)s\t%(filepath)s"])
+        .args(["--no-simulate", "--print", "after_move:%(title)s\t%(id)s\t%(filepath)s"])
         .args(["--progress-template", "download:%(progress._percent_str)s"])
         .arg("-o")
         .arg(out_dir.join("%(id)s.%(ext)s"))
@@ -108,7 +108,7 @@ fn run_once(exe: &Path, url: &str, out_dir: &Path, prog: Option<&Arc<Progress>>,
         }
         s
     });
-    let mut result: Option<(String, PathBuf)> = None;
+    let mut result: Option<(String, String, PathBuf)> = None;
     if let Some(out) = child.stdout.take() {
         use std::io::BufRead;
         let mut rd = std::io::BufReader::new(out);
@@ -120,8 +120,9 @@ fn run_once(exe: &Path, url: &str, out_dir: &Path, prog: Option<&Arc<Progress>>,
                 Ok(_) => {}
             }
             let line = String::from_utf8_lossy(&raw).trim().to_string();
-            if let Some((title, path)) = line.split_once('\t') {
-                result = Some((title.to_string(), PathBuf::from(path)));
+            let cols: Vec<&str> = line.split('\t').collect();
+            if cols.len() == 3 {
+                result = Some((cols[0].to_string(), cols[1].to_string(), PathBuf::from(cols[2])));
             } else if let Some(pct) = line.strip_suffix('%').and_then(|v| v.trim().parse::<f64>().ok()) {
                 if let Some(p) = prog {
                     p.set(Some(pct / 100.0), Some(&format!("유튜브에서 받는 중 {:.0}%", pct)));
@@ -130,12 +131,15 @@ fn run_once(exe: &Path, url: &str, out_dir: &Path, prog: Option<&Arc<Progress>>,
         }
     }
     let status = child.wait().map_err(|e| e.to_string())?;
+    if let Some(p) = prog {
+        p.remove_process(child.id());
+    }
     let err = err_thread.join().unwrap_or_default();
     if prog.is_some_and(|p| p.is_cancelled()) {
         return Err("취소했습니다".into());
     }
     match result {
-        Some(r) if status.success() && r.1.is_file() => Ok(r),
+        Some(r) if status.success() && r.2.is_file() => Ok(r),
         _ => {
             let last = err.lines().filter(|l| !l.trim().is_empty()).last().unwrap_or("").to_string();
             if let Some(l) = log {
@@ -171,11 +175,18 @@ pub fn download(url: &str, prog: Option<&Arc<Progress>>, log: Log) -> Result<Pat
             let _ = up.status();
         }
         match run_once(&exe, url, &out_dir, prog, log) {
-            Ok((title, path)) => {
+            Ok((title, id, path)) => {
+                // 제목에 영상 ID 를 붙여 다른 영상 파일을 덮지 않게 (같은 영상이면 새로 받은 것으로 바꿈)
                 let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("m4a").to_string();
-                let named = out_dir.join(format!("{}.{}", safe_name(&title), ext));
-                let _ = std::fs::remove_file(&named);
-                let fin = if std::fs::rename(&path, &named).is_ok() { named } else { path };
+                let named = out_dir.join(format!("{} [{}].{}", safe_name(&title), safe_name(&id), ext));
+                let fin = if named == path {
+                    path
+                } else {
+                    if named.is_file() {
+                        let _ = std::fs::remove_file(&named);
+                    }
+                    if std::fs::rename(&path, &named).is_ok() { named } else { path }
+                };
                 if let Ok(mut g) = LAST.lock() {
                     *g = Some((url.to_string(), fin.clone()));
                 }

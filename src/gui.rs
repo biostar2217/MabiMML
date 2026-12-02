@@ -420,6 +420,8 @@ pub struct App {
     player: PianoPlayer,
     replay: bool,
     dialogs: Vec<Dialog>,
+    /// 음원 곡을 열며 바꾼 설정의 원래 값 (품질, 격자, 볼륨 단계, 볼륨, 합주, 합주 나누기, 드럼)
+    audio_restore: Option<(String, i64, i64, String, bool, String, bool)>,
     // 유튜브 링크 창
     yt_open: bool,
     yt_url: String,
@@ -563,6 +565,7 @@ impl App {
             player: PianoPlayer::new(),
             replay: false,
             dialogs: vec![],
+            audio_restore: None,
             yt_open: false,
             yt_url: String::new(),
             direct_open: false,
@@ -789,25 +792,6 @@ impl App {
         }
         self.other.transpose = 0;
         self.new_song_reset(path);
-        if crate::audio::is_audio_ext(&crate::omr::ext_of(path)) || crate::audio_yt::is_link(path) {
-            // 음원 채보 곡: 박을 맞춰 두므로 32분음표 격자(균형)·볼륨 기록 안 함이 알맞음
-            self.other.quality = QUALITY_PRESETS[1].0.into();
-            self.quality_chosen();
-            self.other.volume = VOLUME_LABELS[2].0.into();
-            match self.audio_mode {
-                crate::audio::AudioMode::SongInst => {
-                    // 원곡 악기 유지: 나눈 소리마다 합주자, 드럼 포함
-                    self.saved.ensemble = true;
-                    self.saved.ensemble_by = ENSEMBLE_BY[1].into();
-                    self.saved.drums = true;
-                }
-                crate::audio::AudioMode::Song => {
-                    // 멜로디 라인 유지: 한 사람 3파트
-                    self.saved.ensemble = false;
-                }
-                _ => {}
-            }
-        }
         self.file_label = format!("{} 읽는 중…", base_name(path));
         self.status.clear();
         let re_ocr = self.other.re_ocr;
@@ -833,7 +817,9 @@ impl App {
                 let _ = ltx.lock().unwrap().send(m.to_string());
             };
             let opts = LoadOpts { re_ocr, audio_mode, progress: Some(p2.clone()), log: Some(&log), ..Default::default() };
-            let r = load_song(&path2, &opts);
+            // 채보 중 패닉이 나도 창이 '읽는 중'에 멈추지 않게
+            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| load_song(&path2, &opts)))
+                .unwrap_or_else(|_| Err(ConvError::Msg("읽는 중 내부 오류가 났습니다. 이 파일을 피드백으로 보내 주시면 고칠게요".into())));
             let msg = match r {
                 Ok(song) => {
                     if p2.is_cancelled() {
@@ -890,6 +876,7 @@ impl App {
                     }
                 }
                 self.show_song(&path, song.clone());
+                self.apply_audio_defaults(&path);
                 // MML 만들기도 백그라운드에서 (큰 MIDI 는 오래 걸릴 수 있음)
                 let opts = self.convert_options();
                 let l = self.loading.as_mut().unwrap();
@@ -3926,6 +3913,47 @@ impl App {
             }
         });
         send
+    }
+
+    /// 음원 곡을 읽은 뒤에만: 32분음표 격자·볼륨 기록 안 함, 채보 방식에 맞는 합주 설정.
+    /// 바꾸기 전 값은 기억해 두었다가 음원이 아닌 곡을 열면 되돌린다.
+    fn apply_audio_defaults(&mut self, path: &str) {
+        let is_audio = crate::audio::is_audio_ext(&crate::omr::ext_of(path)) || crate::audio_yt::is_link(path);
+        if !is_audio {
+            if let Some(r) = self.audio_restore.take() {
+                self.other.quality = r.0;
+                self.other.grid = r.1;
+                self.other.vol_step = r.2;
+                self.other.volume = r.3;
+                self.saved.ensemble = r.4;
+                self.saved.ensemble_by = r.5;
+                self.saved.drums = r.6;
+            }
+            return;
+        }
+        if self.audio_restore.is_none() {
+            self.audio_restore = Some((
+                self.other.quality.clone(),
+                self.other.grid,
+                self.other.vol_step,
+                self.other.volume.clone(),
+                self.saved.ensemble,
+                self.saved.ensemble_by.clone(),
+                self.saved.drums,
+            ));
+        }
+        self.other.quality = QUALITY_PRESETS[1].0.into();
+        self.quality_chosen();
+        self.other.volume = VOLUME_LABELS[2].0.into();
+        match self.audio_mode {
+            crate::audio::AudioMode::SongInst => {
+                self.saved.ensemble = true;
+                self.saved.ensemble_by = ENSEMBLE_BY[1].into();
+                self.saved.drums = true;
+            }
+            crate::audio::AudioMode::Song => self.saved.ensemble = false,
+            _ => {}
+        }
     }
 
     fn yt_window(&mut self, ctx: &egui::Context) {

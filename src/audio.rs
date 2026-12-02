@@ -176,8 +176,15 @@ pub fn decode_file(path: &str) -> Result<([Vec<f32>; 2], u32), String> {
                 sb.copy_interleaved_ref(buf);
                 let ch = spec.channels.count().max(1);
                 for fr in sb.samples().chunks(ch) {
-                    left.push(fr[0]);
-                    right.push(if ch > 1 { fr[1] } else { fr[0] });
+                    if ch <= 2 {
+                        left.push(fr[0]);
+                        right.push(if ch > 1 { fr[1] } else { fr[0] });
+                    } else {
+                        // 5.1 등: 모든 채널 평균 (센터의 보컬이 빠지지 않게)
+                        let m = fr.iter().sum::<f32>() / ch as f32;
+                        left.push(m);
+                        right.push(m);
+                    }
                 }
             }
             Err(SErr::DecodeError(_)) => continue,
@@ -313,7 +320,8 @@ fn run(sess: &mut ort::session::Session, input_name: &str, shape: Vec<i64>, data
     let res = sess.run(ort::inputs![input_name => t]).map_err(|e| format!("모델 실행 실패: {}", e))?;
     let mut v = Vec::new();
     for o in outs {
-        let (s, d) = res[*o].try_extract_tensor::<f32>().map_err(|e| e.to_string())?;
+        let val = res.get(*o).ok_or_else(|| format!("모델 출력 {} 이 없습니다 (모델 파일이 맞는지 확인)", o))?;
+        let (s, d) = val.try_extract_tensor::<f32>().map_err(|e| e.to_string())?;
         v.push((s.iter().copied().collect(), d.to_vec()));
     }
     Ok(v)
@@ -428,11 +436,13 @@ fn binarize(x: &[f32], threshold: f32, neighbour: usize) -> (Vec<bool>, Vec<f32>
             }
             if mono {
                 b[i] = true;
-                sh[i] = if x[i - 1] > x[i + 1] {
+                let s = if x[i - 1] > x[i + 1] {
                     (x[i + 1] - x[i - 1]) / (x[i] - x[i + 1]) / 2.0
                 } else {
                     (x[i + 1] - x[i - 1]) / (x[i] - x[i - 1]) / 2.0
                 };
+                // 평평한 꼭대기(0/0)는 보정 없이
+                sh[i] = if s.is_finite() { s } else { 0.0 };
             }
         }
     }
@@ -506,7 +516,7 @@ pub fn piano_notes(o: &PianoOut) -> (Vec<ANote>, Vec<(f64, f64)>) {
             notes.push(ANote { start: s, end: e, pitch: (k + 21) as u8, vel: vv });
         }
     }
-    notes.sort_by(|a, b| a.start.partial_cmp(&b.start).unwrap().then(a.pitch.cmp(&b.pitch)));
+    notes.sort_by(|a, b| a.start.total_cmp(&b.start).then(a.pitch.cmp(&b.pitch)));
     // 페달
     let (poff_b, poff_s) = binarize(&o.p_offset, 0.2, 4);
     let pf = &o.p_frame;
@@ -539,7 +549,7 @@ pub fn piano_notes(o: &PianoOut) -> (Vec<ANote>, Vec<(f64, f64)>) {
             }
         }
     }
-    pedals.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap());
+    pedals.sort_by(|a, b| a.0.total_cmp(&b.0));
     (notes, pedals)
 }
 
@@ -558,6 +568,11 @@ pub struct BpOut {
 }
 
 pub fn bp_infer(audio22k: &[f32], prog: Option<&Arc<Progress>>) -> Result<BpOut, String> {
+    bp_infer_with(audio22k, prog, true)
+}
+
+/// report=false: 진행 막대는 건드리지 않고 취소만 살핌
+fn bp_infer_with(audio22k: &[f32], prog: Option<&Arc<Progress>>, report: bool) -> Result<BpOut, String> {
     let mut sess = open_session("basic_pitch.onnx")?;
     let overlap_len = BP_OVERLAP_FRAMES * BP_HOP;
     let hop = BP_N_SAMPLES - overlap_len;
@@ -577,7 +592,9 @@ pub fn bp_infer(audio22k: &[f32], prog: Option<&Arc<Progress>>) -> Result<BpOut,
     for (bi, chunk) in starts.chunks(BATCH).enumerate() {
         if let Some(pr) = prog {
             pr.check().map_err(|_| "취소했습니다".to_string())?;
-            pr.set(Some((bi * BATCH) as f64 / starts.len() as f64), Some("채보 중"));
+            if report {
+                pr.set(Some((bi * BATCH) as f64 / starts.len() as f64), Some("채보 중"));
+            }
         }
         let mut data = Vec::with_capacity(chunk.len() * BP_N_SAMPLES);
         for &s in chunk {
@@ -731,20 +748,30 @@ pub fn bp_notes(o: &BpOut, p: &BpParams) -> Vec<ANote> {
         ev.push((s, i, f, amp));
     }
     if p.melodia {
+        // 행마다 최댓값을 기억해 두고, 지운 행만 다시 계산 (긴 곡에서 전체를 매번 훑지 않게)
+        let row_max = |rem: &Mat, r: usize| -> f32 { rem.v[r * nf..(r + 1) * nf].iter().cloned().fold(f32::MIN, f32::max) };
+        let mut rmax: Vec<f32> = (0..n).map(|r| row_max(&rem, r)).collect();
         loop {
-            // 첫 번째 최댓값 (행 우선)
-            let mut best = 0usize;
+            // 첫 번째 최댓값 (행 우선, 같으면 앞쪽)
+            let mut br = 0usize;
             let mut bv = f32::MIN;
-            for (j, &x) in rem.v.iter().enumerate() {
+            for (r, &x) in rmax.iter().enumerate() {
                 if x > bv {
                     bv = x;
-                    best = j;
+                    br = r;
                 }
             }
             if bv <= p.frame_thresh {
                 break;
             }
-            let (im, f) = (best / nf, best % nf);
+            let mut bc = 0usize;
+            for c in 0..nf {
+                if rem.at(br, c) == bv {
+                    bc = c;
+                    break;
+                }
+            }
+            let (im, f) = (br, bc);
             rem.set(im, f, 0.0);
             let clear = |rem: &mut Mat, i: usize| {
                 rem.set(i, f, 0.0);
@@ -771,6 +798,13 @@ pub fn bp_notes(o: &BpOut, p: &BpParams) -> Vec<ANote> {
                 i -= 1;
             }
             let i_start = (i + 1 + k as isize).max(0) as usize;
+            // 지운 행들의 최댓값 다시
+            let r0 = (i.max(0) as usize).min(n - 1);
+            let r1 = (i_end + 1 + ENERGY_TOL).min(n - 1);
+            for r in r0..=r1 {
+                rmax[r] = row_max(&rem, r);
+            }
+            rmax[im] = row_max(&rem, im);
             if i_end <= i_start || i_end - i_start <= min_len {
                 continue;
             }
@@ -787,7 +821,7 @@ pub fn bp_notes(o: &BpOut, p: &BpParams) -> Vec<ANote> {
             vel: ((127.0 * a).round() as i32).clamp(1, 127) as u8,
         })
         .collect();
-    notes.sort_by(|a, b| a.start.partial_cmp(&b.start).unwrap().then(a.pitch.cmp(&b.pitch)));
+    notes.sort_by(|a, b| a.start.total_cmp(&b.start).then(a.pitch.cmp(&b.pitch)));
     notes
 }
 
@@ -881,8 +915,11 @@ pub fn transcribe_parts(path: &str, mode: AudioMode, prog: Option<&Arc<Progress>
     };
     say("소리 파일 읽는 중");
     let (lr, sr) = decode_file(path)?;
-    let pcm: Vec<f32> = lr[0].iter().zip(lr[1].iter()).map(|(a, b)| (a + b) * 0.5).collect();
-    let secs = pcm.len() as f64 / sr as f64;
+    let secs = lr[0].len() as f64 / sr as f64;
+    if secs < 1.0 {
+        return Err(format!("소리가 너무 짧습니다 ({:.1}초). 1초 이상인 파일을 넣어 주세요", secs));
+    }
+    let mono = |lr: &[Vec<f32>; 2]| -> Vec<f32> { lr[0].iter().zip(lr[1].iter()).map(|(a, b)| (a + b) * 0.5).collect() };
     say(&format!("소리 {:.0}초 읽음, 채보 준비 중", secs));
     if let Some(p) = prog {
         let per_sec = match mode {
@@ -895,19 +932,19 @@ pub fn transcribe_parts(path: &str, mode: AudioMode, prog: Option<&Arc<Progress>
     }
     match mode {
         AudioMode::Piano => {
-            let a = resample(&pcm, sr, PT_SR);
+            let a = resample(&mono(&lr), sr, PT_SR);
             let out = piano_infer(&a, prog)?;
             let (notes, pedals) = piano_notes(&out);
             Ok((vec![Part { name: "Piano".into(), program: 0, notes, pedals, drum: false }], vec![]))
         }
         AudioMode::General => {
-            let a = resample(&pcm, sr, BP_SR);
+            let a = resample(&mono(&lr), sr, BP_SR);
             let out = bp_infer(&a, prog)?;
             let notes = bp_notes(&out, &BpParams::default());
             Ok((vec![Part { name: "Audio".into(), program: 0, notes, pedals: vec![], drum: false }], vec![]))
         }
-        AudioMode::Song => song_parts(&lr, sr, false, prog, log),
-        AudioMode::SongInst => song_parts(&lr, sr, true, prog, log),
+        AudioMode::Song => song_parts(lr, sr, false, prog, log),
+        AudioMode::SongInst => song_parts(lr, sr, true, prog, log),
     }
 }
 
@@ -919,6 +956,10 @@ pub fn transcribe_to_smf(path: &str, mode: AudioMode, prog: Option<&Arc<Progress
     }
     if let Some(l) = log {
         l(&format!("음 {}개 찾음", n));
+    }
+    // 시험용: 박 맞추기 전 채보 그대로 (원래 시간)
+    if let Some(p) = std::env::var_os("MABIMML_AUDIO_DUMP_RAW") {
+        let _ = std::fs::write(p, parts_to_smf(&parts, 120.0));
     }
     // 빠르기 찾기: 노래 곡은 드럼, 나머지는 음 시작점
     let onsets = if drum_onsets.len() >= 16 { drum_onsets } else { note_onsets(&parts) };
@@ -958,7 +999,7 @@ pub fn transcribe_to_smf(path: &str, mode: AudioMode, prog: Option<&Arc<Progress
 /// 겹치는 음 가운데 가장 높은(top) 또는 낮은 음만 남겨 한 줄로
 pub fn skyline(mut notes: Vec<ANote>, top: bool) -> Vec<ANote> {
     notes.sort_by(|a, b| {
-        a.start.partial_cmp(&b.start).unwrap().then(if top { b.pitch.cmp(&a.pitch) } else { a.pitch.cmp(&b.pitch) })
+        a.start.total_cmp(&b.start).then(if top { b.pitch.cmp(&a.pitch) } else { a.pitch.cmp(&b.pitch) })
     });
     let mut out: Vec<ANote> = Vec::new();
     for n in notes {
@@ -980,7 +1021,7 @@ pub fn skyline(mut notes: Vec<ANote>, top: bool) -> Vec<ANote> {
     out.into_iter().filter(|n| n.end - n.start >= 0.08).collect()
 }
 
-fn song_parts(lr: &[Vec<f32>; 2], sr: u32, keep_instruments: bool, prog: Option<&Arc<Progress>>, log: Log) -> Result<(Vec<Part>, Vec<(f64, f64)>), String> {
+fn song_parts(lr: [Vec<f32>; 2], sr: u32, keep_instruments: bool, prog: Option<&Arc<Progress>>, log: Log) -> Result<(Vec<Part>, Vec<(f64, f64)>), String> {
     let say = |m: &str| {
         if let Some(l) = log {
             l(m);
@@ -988,13 +1029,14 @@ fn song_parts(lr: &[Vec<f32>; 2], sr: u32, keep_instruments: bool, prog: Option<
     };
     say(if keep_instruments { "소리 나누기 준비 중 (보컬·기타·피아노·베이스·드럼·나머지)" } else { "소리 나누기 준비 중 (보컬·베이스·나머지)" });
     let st: [Vec<f32>; 2] = [resample(&lr[0], sr, crate::audio_sep::SR), resample(&lr[1], sr, crate::audio_sep::SR)];
+    drop(lr);
     let mut sess = open_session(if keep_instruments { "htdemucs_6s_core.onnx" } else { "htdemucs_core.onnx" })?;
-    let stems = crate::audio_sep::separate(&mut sess, &st, prog)?;
+    let stems = crate::audio_sep::separate(&mut sess, st, prog)?;
     drop(sess);
     if let Some(d) = std::env::var_os("MABIMML_AUDIO_STEMS") {
         // 시험용: 나눈 소리 저장 (32비트 실수 wav 대신 원시 f32 모노)
         for (i, name) in crate::audio_sep::SOURCES6.iter().enumerate().take(stems.len()) {
-            let mono: Vec<u8> = stems[i][0].iter().zip(stems[i][1].iter()).flat_map(|(a, b)| ((a + b) * 0.5).to_le_bytes()).collect();
+            let mono: Vec<u8> = stems[i].iter().flat_map(|a| a.to_le_bytes()).collect();
             let _ = std::fs::write(Path::new(&d).join(format!("{}.f32", name)), mono);
         }
     }
@@ -1007,36 +1049,51 @@ fn song_parts(lr: &[Vec<f32>; 2], sr: u32, keep_instruments: bool, prog: Option<
             ("Vocal (flute)", 3, 73, Some(true), vocal),
             ("Guitar", 4, 25, None, poly),
             ("Piano", 5, 0, None, poly),
-            ("Other (strings)", 2, 48, None, poly),
+            // '나머지'(신스·현악·효과음 섞임)는 악기를 알 수 없으니 억지로 잇지 않고 뺀다
             ("Bass", 1, 33, Some(false), bass),
         ]
     } else {
         vec![("Vocal", 3, 73, Some(true), vocal), ("Other", 2, 0, None, poly), ("Bass", 1, 33, Some(false), bass)]
     };
     let n_plan = plan.len();
+    // 소리마다 크기 비율 (원곡 악기 유지에서 거의 안 들리는 악기는 빼려고)
+    let energy: Vec<f64> = stems.iter().map(|s| s.iter().map(|v| (*v as f64) * (*v as f64)).sum::<f64>() / s.len().max(1) as f64).collect();
+    let etotal: f64 = energy.iter().sum::<f64>().max(1e-12);
+    let share = |si: usize| energy.get(si).copied().unwrap_or(0.0) / etotal;
     let mut parts = Vec::new();
     for (k, (name, si, program, mono, params)) in plan.iter().enumerate() {
         if let Some(p) = prog {
             p.check().map_err(|_| "취소했습니다".to_string())?;
             p.set(Some(0.97), Some(&format!("{} 채보 중 ({}/{})", name, k + 1, n_plan)));
         }
-        let m: Vec<f32> = stems[*si][0].iter().zip(stems[*si][1].iter()).map(|(a, b)| (a + b) * 0.5).collect();
-        let a = resample(&m, crate::audio_sep::SR, BP_SR);
-        let out = bp_infer(&a, None)?;
-        let mut notes = bp_notes(&out, params);
+        let mut notes = if *si == 3 && find_file("crepe_tiny.onnx").is_some() {
+            // 보컬은 노래 전용 음높이 모델로
+            vocal_melody(&resample(&stems[*si], crate::audio_sep::SR, 16000), prog)?
+        } else {
+            let a = resample(&stems[*si], crate::audio_sep::SR, BP_SR);
+            let out = bp_infer_with(&a, prog, false)?;
+            bp_notes(&out, params)
+        };
         if let Some(top) = mono {
             notes = skyline(notes, *top);
         }
         say(&format!("{}: 음 {}개", name, notes.len()));
-        // 거의 비어 있는 소리(예: 기타 없는 곡의 기타)는 빼기
-        if keep_instruments && notes.len() < 8 {
-            continue;
+        // 원곡 악기 유지: 확실히 들리는 악기만 (기타·피아노는 전체 소리의 8% 이상, 베이스 3% 이상, 음 30개 이상)
+        if keep_instruments {
+            let need = match *si {
+                4 | 5 => 0.08,
+                1 => 0.03,
+                _ => 0.0,
+            };
+            if notes.len() < 30 || share(*si) < need {
+                say(&format!("{}: 소리가 작거나 음이 적어 뺌 (크기 {:.0}%)", name, share(*si) * 100.0));
+                continue;
+            }
         }
         parts.push(Part { name: name.to_string(), program: *program, notes, pedals: vec![], drum: false });
     }
-    let dm: Vec<f32> = stems[0][0].iter().zip(stems[0][1].iter()).map(|(a, b)| (a + b) * 0.5).collect();
-    let hits = drum_hits(&resample(&dm, crate::audio_sep::SR, 22050), 22050);
-    if keep_instruments && hits.len() >= 16 {
+    let hits = drum_hits(&resample(&stems[0], crate::audio_sep::SR, 22050), 22050);
+    if keep_instruments && hits.len() >= 16 && share(0) >= 0.03 {
         let notes: Vec<ANote> = hits
             .iter()
             .map(|&(t, w, n)| ANote { start: t, end: t + 0.1, pitch: n, vel: (40.0 + 87.0 * w).round().clamp(1.0, 127.0) as u8 })
@@ -1048,6 +1105,177 @@ fn song_parts(lr: &[Vec<f32>; 2], sr: u32, keep_instruments: bool, prog: Option<
     Ok((parts, drums))
 }
 
+// ---------------------------------------------------------------- 보컬 멜로디 (CREPE)
+
+/// 보컬(나눈 소리, 16 kHz) → 한 줄 멜로디. CREPE tiny(MIT, torchcrepe 무게) + 비터비 + 음 나누기.
+/// 보컬에 Basic Pitch 를 쓰면 꺾는 창법에서 음이 절반쯤 틀려(12-02 Ado 곡 pyin 대비 52%), CREPE 는 78%.
+pub fn vocal_melody(y: &[f32], prog: Option<&Arc<Progress>>) -> Result<Vec<ANote>, String> {
+    const W: usize = 1024;
+    const HOP: usize = 160;
+    const BINS: usize = 360;
+    let mut sess = open_session("crepe_tiny.onnx")?;
+    let n_frames = 1 + y.len() / HOP;
+    let mut padded = vec![0f32; W / 2];
+    padded.extend_from_slice(y);
+    padded.resize(padded.len() + W / 2 + W, 0.0);
+    let mut probs: Vec<f32> = Vec::with_capacity(n_frames * BINS);
+    let mut db = vec![0f32; n_frames];
+    const BATCH: usize = 512;
+    let mut f = 0;
+    while f < n_frames {
+        if let Some(p) = prog {
+            p.check().map_err(|_| "취소했습니다".to_string())?;
+        }
+        let b = BATCH.min(n_frames - f);
+        let mut data = Vec::with_capacity(b * W);
+        for k in 0..b {
+            let fr = &padded[(f + k) * HOP..(f + k) * HOP + W];
+            let mean = fr.iter().map(|v| *v as f64).sum::<f64>() / W as f64;
+            let var = fr.iter().map(|v| (*v as f64 - mean).powi(2)).sum::<f64>() / (W - 1) as f64;
+            let sd = var.sqrt().max(1e-10);
+            let ms = fr.iter().map(|v| (*v as f64).powi(2)).sum::<f64>() / W as f64;
+            db[f + k] = (20.0 * (ms.sqrt() + 1e-9).log10()) as f32;
+            data.extend(fr.iter().map(|v| ((*v as f64 - mean) / sd) as f32));
+        }
+        let out = run(&mut sess, "frames", vec![b as i64, W as i64], data, &["probs"])?;
+        probs.extend_from_slice(&out[0].1);
+        f += b;
+    }
+    // 50~1100 Hz 밖은 지움
+    let to_bin = |hz: f64| (1200.0 * (hz / 10.0).log2() - 1997.3794084376191) / 20.0;
+    let lo = to_bin(50.0).floor().max(0.0) as usize;
+    let hi = (to_bin(1100.0).ceil() as usize).min(BINS);
+    // 비터비 (전이는 ±11 칸 삼각형, librosa.sequence.viterbi 와 같게 로그 영역)
+    let mut trans = vec![[0f64; 23]; BINS]; // trans[i][d+11] = ln P(i -> i+d)
+    for i in 0..BINS {
+        let row: f64 = (0..BINS).map(|j| (12 - (i as i64 - j as i64).abs()).max(0) as f64).sum();
+        for d in -11i64..=11 {
+            let j = i as i64 + d;
+            trans[i][(d + 11) as usize] = if j >= 0 && (j as usize) < BINS { ((12 - d.abs()) as f64 / row).ln() } else { f64::NEG_INFINITY };
+        }
+    }
+    let tiny = f64::MIN_POSITIVE;
+    // 프레임마다 softmax(범위 안) 의 로그
+    let frame_logp = |t: usize| -> Vec<f64> {
+        let row = &probs[t * BINS..(t + 1) * BINS];
+        let m = row[lo..hi].iter().cloned().fold(f32::MIN, f32::max) as f64;
+        let s: f64 = row[lo..hi].iter().map(|v| (*v as f64 - m).exp()).sum();
+        (0..BINS).map(|j| if j < lo || j >= hi { tiny.ln() } else { ((row[j] as f64 - m).exp() / s + tiny).ln() }).collect()
+    };
+    let lp0 = frame_logp(0);
+    let mut val: Vec<f64> = (0..BINS).map(|j| (1.0 / BINS as f64).ln() + lp0[j]).collect();
+    let mut ptr = vec![0u16; n_frames * BINS];
+    for t in 1..n_frames {
+        let lp = frame_logp(t);
+        let mut nv = vec![f64::NEG_INFINITY; BINS];
+        for j in 0..BINS {
+            let mut best = f64::NEG_INFINITY;
+            let mut bi = j;
+            let i0 = j.saturating_sub(11);
+            let i1 = (j + 11).min(BINS - 1);
+            for i in i0..=i1 {
+                let d = j as i64 - i as i64;
+                let v = val[i] + trans[i][(d + 11) as usize];
+                if v > best {
+                    best = v;
+                    bi = i;
+                }
+            }
+            nv[j] = best + lp[j];
+            ptr[t * BINS + j] = bi as u16;
+        }
+        val = nv;
+    }
+    let mut bins = vec![0usize; n_frames];
+    bins[n_frames - 1] = (0..BINS).max_by(|a, b| val[*a].total_cmp(&val[*b]).then(b.cmp(a))).unwrap_or(0);
+    for t in (1..n_frames).rev() {
+        bins[t - 1] = ptr[t * BINS + bins[t]] as usize;
+    }
+    // 음높이·확신도
+    let midi: Vec<f64> = bins
+        .iter()
+        .map(|&b| {
+            let hz = 10.0 * 2f64.powf((20.0 * b as f64 + 1997.3794084376191) / 1200.0);
+            12.0 * (hz / 440.0).log2() + 69.0
+        })
+        .collect();
+    let per_raw: Vec<f32> = (0..n_frames).map(|t| if bins[t] >= lo && bins[t] < hi { probs[t * BINS + bins[t]] } else { 0.0 }).collect();
+    let per: Vec<f32> = (0..n_frames)
+        .map(|t| {
+            let a = t.saturating_sub(2);
+            let b = (t + 3).min(n_frames);
+            let mut w: Vec<f32> = per_raw[a..b].to_vec();
+            w.sort_by(|x, y| x.total_cmp(y));
+            w[w.len() / 2]
+        })
+        .collect();
+    let dbmax = db.iter().cloned().fold(f32::MIN, f32::max);
+    let voiced: Vec<bool> = (0..n_frames).map(|t| per[t] > 0.45 && db[t] > dbmax - 40.0).collect();
+    Ok(segment_melody(&midi, &voiced, HOP as f64 / 16000.0))
+}
+
+/// 음높이 곡선을 음표로: 유성 구간마다, 5프레임 평균을 반올림한 음이 7프레임 넘게 바뀌면 새 음
+pub fn segment_melody(midi: &[f64], voiced: &[bool], hop: f64) -> Vec<ANote> {
+    let n = midi.len();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < n {
+        if !voiced[i] {
+            i += 1;
+            continue;
+        }
+        let mut j = i;
+        while j < n && voiced[j] {
+            j += 1;
+        }
+        let seg = &midi[i..j];
+        let len = seg.len();
+        // np.convolve(seg, ones(5)/5, 'same')
+        let sm: Vec<f64> = (0..len)
+            .map(|k| {
+                let mut s = 0.0;
+                for d in -2i64..=2 {
+                    let q = k as i64 + d;
+                    if q >= 0 && (q as usize) < len {
+                        s += seg[q as usize];
+                    }
+                }
+                (s / 5.0).round()
+            })
+            .collect();
+        let median = |a: usize, b: usize| -> f64 {
+            let mut v: Vec<f64> = seg[a..b].to_vec();
+            v.sort_by(|x, y| x.total_cmp(y));
+            let m = v.len();
+            if m % 2 == 1 { v[m / 2] } else { (v[m / 2 - 1] + v[m / 2]) / 2.0 }
+        };
+        let mut k0 = 0;
+        let mut cp = sm[0];
+        let mut k = 1;
+        while k < len {
+            if sm[k] != cp {
+                let mut run = 1;
+                while k + run < len && sm[k + run] == sm[k] {
+                    run += 1;
+                }
+                if run >= 7 {
+                    out.push((i + k0, i + k, median(k0, k)));
+                    k0 = k;
+                    cp = sm[k];
+                }
+                k += run;
+                continue;
+            }
+            k += 1;
+        }
+        out.push((i + k0, i + len, median(k0, len)));
+        i = j;
+    }
+    out.into_iter()
+        .filter(|(a, b, _)| (*b - *a) as f64 * hop >= 0.08)
+        .map(|(a, b, p)| ANote { start: a as f64 * hop, end: b as f64 * hop, pitch: p.round().clamp(0.0, 127.0) as u8, vel: 90 })
+        .collect()
+}
 // ---------------------------------------------------------------- 빠르기 찾기
 
 /// 소리의 타격 시점 (스펙트럼 증가량 극대값) → (초, 세기 0~1)
@@ -1092,9 +1320,12 @@ pub fn drum_hits(x: &[f32], sr: u32) -> Vec<(f64, f64, u8)> {
         env[f] = flux;
     }
     let mut sorted = env.clone();
-    sorted.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    sorted.sort_by(|a, b| a.total_cmp(b));
     let delta = sorted[sorted.len() * 6 / 10] * 0.5;
-    let emax = sorted.last().copied().unwrap_or(1.0).max(1e-9);
+    let emax = sorted.last().copied().unwrap_or(0.0);
+    if emax <= 1e-6 {
+        return vec![];
+    }
     let mut out = Vec::new();
     let mut last: isize = -100;
     for i in 3..frames.saturating_sub(10) {
@@ -1105,7 +1336,8 @@ pub fn drum_hits(x: &[f32], sr: u32) -> Vec<(f64, f64, u8)> {
         }
         let a0 = i.saturating_sub(10);
         let avg = env[a0..=i + 10].iter().sum::<f32>() / (i + 10 - a0 + 1) as f32;
-        if v < avg + delta || (i as isize - last) <= 4 {
+        // 무음·아주 작은 소리는 타격이 아님
+        if v <= 0.0 || v < emax * 0.05 || v < avg + delta || (i as isize - last) <= 4 {
             continue;
         }
         last = i as isize;
@@ -1126,7 +1358,7 @@ pub fn drum_hits(x: &[f32], sr: u32) -> Vec<(f64, f64, u8)> {
 /// 음 시작점 (20ms 안의 여러 음은 하나로) → (초, 세기)
 pub fn note_onsets(parts: &[Part]) -> Vec<(f64, f64)> {
     let mut v: Vec<(f64, f64)> = parts.iter().flat_map(|p| p.notes.iter().map(|n| (n.start, n.vel as f64 / 127.0))).collect();
-    v.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap());
+    v.sort_by(|a, b| a.0.total_cmp(&b.0));
     let mut out: Vec<(f64, f64)> = Vec::new();
     for x in v {
         if out.last().is_some_and(|l| x.0 - l.0 <= 0.02) {

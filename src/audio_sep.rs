@@ -161,9 +161,9 @@ fn run_segment(sess: &mut ort::session::Session, fft: &Fft, mix: &[Vec<f64>; 2])
     let tm = Tensor::from_array((vec![1i64, 2, SEG as i64], mixv.into_boxed_slice())).map_err(|e| e.to_string())?;
     let tg = Tensor::from_array((vec![1i64, 4, NBIN as i64, t_len as i64], mag.into_boxed_slice())).map_err(|e| e.to_string())?;
     let res = sess.run(ort::inputs!["mix" => tm, "mag" => tg]).map_err(|e| format!("소리 나누기 실패: {}", e))?;
-    let (sshape, spec) = res["spec"].try_extract_tensor::<f32>().map_err(|e| e.to_string())?; // (1,S,4,2048,T)
+    let (sshape, spec) = res.get("spec").ok_or("소리 나누기 모델 출력(spec)이 없습니다")?.try_extract_tensor::<f32>().map_err(|e| e.to_string())?; // (1,S,4,2048,T)
     let n_src = sshape[1] as usize;
-    let (_, wave) = res["wave"].try_extract_tensor::<f32>().map_err(|e| e.to_string())?; // (1,4,2,SEG)
+    let (_, wave) = res.get("wave").ok_or("소리 나누기 모델 출력(wave)이 없습니다")?.try_extract_tensor::<f32>().map_err(|e| e.to_string())?; // (1,4,2,SEG)
     let mut out = Vec::new();
     for s in 0..n_src {
         let mut chans: [Vec<f64>; 2] = [Vec::new(), Vec::new()];
@@ -179,12 +179,16 @@ fn run_segment(sess: &mut ort::session::Session, fft: &Fft, mix: &[Vec<f64>; 2])
     Ok(out)
 }
 
-/// 44.1 kHz 스테레오 → 소리 S개 (SOURCES 또는 SOURCES6 순서) 각각 [L, R]
+/// 44.1 kHz 스테레오 → 소리 S개 (SOURCES 또는 SOURCES6 순서), 각각 모노(L·R 평균).
+/// 긴 곡도 메모리를 덜 쓰도록 결과는 바로 모노 f32 로 모은다 (채보는 모노만 씀)
 pub fn separate(
     sess: &mut ort::session::Session,
-    lr: &[Vec<f32>; 2],
+    lr: [Vec<f32>; 2],
     prog: Option<&Arc<Progress>>,
-) -> Result<Vec<[Vec<f32>; 2]>, String> {
+) -> Result<Vec<Vec<f32>>, String> {
+    if lr[0].is_empty() {
+        return Err("소리가 비어 있습니다".into());
+    }
     let len = lr[0].len();
     let fft = Fft::new();
     // 정규화 (모노 평균의 평균·표준편차, 표본 표준편차)
@@ -192,10 +196,14 @@ pub fn separate(
     let mean = refm.iter().sum::<f64>() / len as f64;
     let var = refm.iter().map(|v| (v - mean) * (v - mean)).sum::<f64>() / (len.max(2) - 1) as f64;
     let std = var.sqrt() + 1e-8;
-    let wav: [Vec<f64>; 2] = [
-        lr[0].iter().map(|v| (*v as f64 - mean) / std).collect(),
-        lr[1].iter().map(|v| (*v as f64 - mean) / std).collect(),
-    ];
+    drop(refm);
+    // 제자리에서 정규화 (복사본을 만들지 않음)
+    let mut wav = lr;
+    for ch in wav.iter_mut() {
+        for v in ch.iter_mut() {
+            *v = ((*v as f64 - mean) / std) as f32;
+        }
+    }
     let stride = (0.75 * SEG as f64) as usize;
     let weight: Vec<f64> = {
         let h = SEG / 2;
@@ -204,8 +212,8 @@ pub fn separate(
         let m = w.iter().cloned().fold(0.0, f64::max);
         w.iter().map(|v| v / m).collect()
     };
-    let mut out: Vec<[Vec<f64>; 2]> = Vec::new();
-    let mut sumw = vec![0f64; len];
+    let mut out: Vec<Vec<f32>> = Vec::new();
+    let mut sumw = vec![0f32; len];
     let offsets: Vec<usize> = (0..len).step_by(stride).collect();
     for (k, &off) in offsets.iter().enumerate() {
         if let Some(p) = prog {
@@ -219,32 +227,30 @@ pub fn separate(
             (0..SEG as isize)
                 .map(|i| {
                     let j = start + i;
-                    if j >= 0 && (j as usize) < len { wav[c][j as usize] } else { 0.0 }
+                    if j >= 0 && (j as usize) < len { wav[c][j as usize] as f64 } else { 0.0 }
                 })
                 .collect()
         });
         let res = run_segment(sess, &fft, &seg)?;
         let trim = delta / 2;
         if out.is_empty() {
-            out = vec![[vec![0f64; len], vec![0f64; len]]; res.len()];
+            out = vec![vec![0f32; len]; res.len()];
         }
         for s in 0..res.len() {
-            for c in 0..2 {
-                for i in 0..chunk_len {
-                    out[s][c][off + i] += weight[i] * res[s][c][trim + i];
-                }
+            for i in 0..chunk_len {
+                out[s][off + i] += (weight[i] * 0.5 * (res[s][0][trim + i] + res[s][1][trim + i])) as f32;
             }
         }
         for i in 0..chunk_len {
-            sumw[off + i] += weight[i];
+            sumw[off + i] += weight[i] as f32;
         }
     }
-    Ok(out
-        .into_iter()
-        .map(|st| {
-            std::array::from_fn(|c| st[c].iter().zip(sumw.iter()).map(|(v, w)| ((v / w) * std + mean) as f32).collect())
-        })
-        .collect())
+    for st in out.iter_mut() {
+        for (v, w) in st.iter_mut().zip(sumw.iter()) {
+            *v = ((*v as f64 / *w as f64) * std + mean) as f32;
+        }
+    }
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -260,10 +266,11 @@ mod tests {
     #[test]
     fn stft_istft_roundtrip() {
         let fft = Fft::new();
-        let x: Vec<f64> = (0..SEG).map(|i| ((i as f64) * 0.01).sin() * 0.3 + ((i * 7919) % 101) as f64 / 1000.0).collect();
+        // _spec 은 마지막 주파수 칸·가장자리 프레임을 버리므로, 부드러운 소리의 가운데만 비교
+        let x: Vec<f64> = (0..SEG).map(|i| ((i as f64) * 0.01).sin() * 0.3 + ((i as f64) * 0.003).cos() * 0.2).collect();
         let z = fft.spec(&x);
         let y = fft.ispec(&z);
-        let err = x.iter().zip(y.iter()).map(|(a, b)| (a - b).abs()).fold(0.0, f64::max);
+        let err = x[HL * 4..SEG - HL * 4].iter().zip(y[HL * 4..SEG - HL * 4].iter()).map(|(a, b)| (a - b).abs()).fold(0.0, f64::max);
         assert!(err < 1e-6, "err {}", err);
     }
 }
