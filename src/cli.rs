@@ -38,6 +38,7 @@ MIDI / MusicXML / 악보 PDF 파일을 PC판 마비노기 MML(MML@멜로디,화�
   --no-jabchiel              자브키엘의 악보집용 맞춤을 하지 않음
   --sustain all|bass|off     페달 처리
   --audiveris 경로           Audiveris 실행 파일 경로 (지정하면 기억)
+  --audio-mode piano|general  음원(mp3·m4a·wav) 채보 방식: 피아노 곡 / 일반
   --re-ocr                   PDF/이미지를 다시 인식
   --list                     트랙 목록만 보여주고 끝냄
   -r, --rank 랭크            작곡 랭크 (기본 1)
@@ -94,6 +95,7 @@ struct Args {
     sustain: String,
     audiveris: Option<String>,
     re_ocr: bool,
+    audio_mode: crate::audio::AudioMode,
     list: bool,
     rank: String,
     with_song: bool,
@@ -203,6 +205,7 @@ fn parse(argv: &[String]) -> Result<Option<Args>, String> {
             "--sustain" => a.sustain = choice(val(&mut i)?, &["all", "bass", "off"], "--sustain")?,
             "--audiveris" => a.audiveris = Some(val(&mut i)?),
             "--re-ocr" => a.re_ocr = true,
+            "--audio-mode" => a.audio_mode = crate::audio::AudioMode::from_key(&choice(val(&mut i)?, &["piano", "general"], "--audio-mode")?),
             "--list" => a.list = true,
             "-r" | "--rank" => a.rank = val(&mut i)?,
             "--with-song" => a.with_song = true,
@@ -284,6 +287,7 @@ pub fn main(argv: &[String]) -> i32 {
             pedal: !a.no_pedal,
             expression: !a.no_expression,
             re_ocr: a.re_ocr,
+            audio_mode: a.audio_mode,
             ..Default::default()
         };
         match load_song(a.input.as_ref().unwrap(), &lo) {

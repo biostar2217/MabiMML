@@ -153,11 +153,13 @@ pub struct LoadOpts<'a> {
     pub expression: bool,
     pub re_ocr: bool,
     pub progress: Option<Arc<Progress>>,
+    /// 음원 파일을 열 때 채보 방식
+    pub audio_mode: crate::audio::AudioMode,
 }
 
 impl Default for LoadOpts<'_> {
     fn default() -> Self {
-        LoadOpts { audiveris: None, log: None, keep_omr: true, pedal: true, expression: true, re_ocr: false, progress: None }
+        LoadOpts { audiveris: None, log: None, keep_omr: true, pedal: true, expression: true, re_ocr: false, progress: None, audio_mode: Default::default() }
     }
 }
 
@@ -230,6 +232,16 @@ pub fn load_song(path: &str, o: &LoadOpts) -> Res<Song> {
         }
         let mut song = read_xml_files(&files)?;
         song.omr_files = files;
+        return Ok(song);
+    }
+    if crate::audio::is_audio_ext(&ext) {
+        let smf = crate::audio::transcribe_to_smf(path, o.audio_mode, o.progress.as_ref(), o.log).map_err(|e| {
+            if o.progress.as_ref().is_some_and(|p| p.is_cancelled()) { ConvError::Cancelled } else { ConvError::Msg(e) }
+        })?;
+        let mut song = crate::midi_io::read_midi_bytes(&smf, o.pedal, o.expression)?;
+        if song.title.is_empty() {
+            song.title = Path::new(path).file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+        }
         return Ok(song);
     }
     if [".mid", ".midi", ".rmi", ".kar"].contains(&ext.as_str()) {
