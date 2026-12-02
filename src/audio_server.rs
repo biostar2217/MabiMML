@@ -12,24 +12,25 @@ use std::time::Duration;
 
 type Log<'a> = crate::audio::Log<'a>;
 
-pub const CFG_SERVER: &str = "ss2_server_url";
+/// 채보 서버 주소 (앱 안에 고정 — 남븝님 지시. 시험할 때만 환경 변수 MABIMML_SS2_SERVER 로 바꿈)
+pub const SERVER_URL: &str = "https://nambebmabi.com/mabimml/transcribe";
 
-/// 설정의 서버 주소 (비어 있으면 고품질 끔). 환경 변수 MABIMML_SS2_SERVER 가 먼저
 pub fn server_url() -> String {
     if let Ok(u) = std::env::var("MABIMML_SS2_SERVER") {
         if !u.trim().is_empty() {
             return u.trim().trim_end_matches('/').to_string();
         }
     }
-    crate::config::load()
-        .get(CFG_SERVER)
-        .and_then(|v| v.as_str())
-        .map(|s| s.trim().trim_end_matches('/').to_string())
-        .unwrap_or_default()
+    SERVER_URL.to_string()
 }
-
-/// 채보 서버용 설치 번호 (비밀값 아님, 한 사람 1곡 제한에만 씀). 피드백 인증값과는 따로 둔다
+/// 채보 서버용 PC 번호: 윈도우 MachineGuid 를 SHA-256 으로 바꾼 앞 32자 ("MabiMML-ss2-v1:" + GUID).
+/// 서버는 이 번호로 PC당 하루 사용 횟수를 센다. 원래 GUID 는 보내지 않는다. 못 읽으면 설치 때 만든 임의 번호
 pub fn client_id() -> String {
+    use sha2::{Digest, Sha256};
+    if let Some(g) = machine_guid() {
+        let h = Sha256::digest(format!("MabiMML-ss2-v1:{}", g.trim().to_lowercase()).as_bytes());
+        return h.iter().take(16).map(|b| format!("{:02x}", b)).collect();
+    }
     let mut cfg = crate::config::load();
     if let Some(s) = cfg.get("ss2_client_id").and_then(|v| v.as_str()).filter(|s| s.len() >= 16) {
         return s.to_string();
@@ -46,6 +47,28 @@ pub fn client_id() -> String {
     id
 }
 
+#[cfg(windows)]
+fn machine_guid() -> Option<String> {
+    use windows_sys::Win32::System::Registry::{RegGetValueW, HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ, RRF_SUBKEY_WOW6464KEY};
+    let key: Vec<u16> = "SOFTWARE\\Microsoft\\Cryptography\0".encode_utf16().collect();
+    let val: Vec<u16> = "MachineGuid\0".encode_utf16().collect();
+    let mut buf = [0u16; 128];
+    let mut size: u32 = (buf.len() * 2) as u32;
+    let r = unsafe {
+        RegGetValueW(HKEY_LOCAL_MACHINE, key.as_ptr(), val.as_ptr(), RRF_RT_REG_SZ | RRF_SUBKEY_WOW6464KEY, std::ptr::null_mut(), buf.as_mut_ptr() as *mut _, &mut size)
+    };
+    if r != 0 {
+        return None;
+    }
+    let n = (size as usize / 2).saturating_sub(1).min(buf.len());
+    let s = String::from_utf16_lossy(&buf[..n]);
+    if s.trim().is_empty() { None } else { Some(s) }
+}
+
+#[cfg(not(windows))]
+fn machine_guid() -> Option<String> {
+    None
+}
 /// 올릴 소리: 서버는 24 kHz 모노로 읽으므로 그렇게 줄인 16비트 WAV (10분이면 약 29MB, 서버 한도 60MB)
 fn compact_wav(path: &str) -> Result<Vec<u8>, String> {
     let (lr, sr) = crate::audio::decode_file(path)?;
@@ -199,7 +222,7 @@ pub fn result_to_parts(res: &Value) -> Result<(Vec<Part>, f64), String> {
 pub fn transcribe(path_or_url: &str, prog: Option<&Arc<Progress>>, log: Log) -> Result<Vec<u8>, String> {
     let base = server_url();
     if base.is_empty() {
-        return Err("고품질 채보 서버 주소가 없습니다. 설정 ▼ → '고품질 채보 서버 주소'에 넣어 주세요".into());
+        return Err("고품질 채보 서버 주소가 없습니다".into());
     }
     let say = |m: &str| {
         if let Some(l) = log {
@@ -218,7 +241,14 @@ pub fn transcribe(path_or_url: &str, prog: Option<&Arc<Progress>>, log: Log) -> 
                     say("이미 보낸 곡이 있어 그 곡의 결과를 기다립니다 (한 사람 1곡)");
                     Ok(v)
                 } else {
-                    Err(v.get("error").and_then(|e| e.as_str()).unwrap_or("채보 서버가 바쁩니다. 잠시 뒤 다시 해 보세요").to_string())
+                    // 하루 횟수 다 씀 등: 서버 안내 + 다시 쓸 시각
+                    let mut m = v.get("error").and_then(|e| e.as_str()).unwrap_or("채보 서버가 바쁩니다. 잠시 뒤 다시 해 보세요").to_string();
+                    if let Some(r) = v.get("reset_at").and_then(|e| e.as_str()) {
+                        if r.len() >= 16 && !m.contains(&r[11..16]) {
+                            m.push_str(&format!(" (다시 쓸 수 있는 때: {} {})", &r[5..10].replace('-', "/"), &r[11..16]));
+                        }
+                    }
+                    Err(m)
                 }
             }
             other => read_json(other),
@@ -238,6 +268,9 @@ pub fn transcribe(path_or_url: &str, prog: Option<&Arc<Progress>>, log: Log) -> 
         let enc: String = name.bytes().map(|b| if b.is_ascii_alphanumeric() || b".-_".contains(&b) { (b as char).to_string() } else { format!("%{:02X}", b) }).collect();
         send(ag.post(&format!("{}/api/v1/jobs", base)).set("Content-Type", "audio/wav").set("X-Filename", &enc).set("X-Client-Id", &cid).send_bytes(&bytes))?
     };
+    if let Some(n) = created.get("remaining_today").and_then(|v| v.as_i64()) {
+        say(&format!("오늘 남은 고품질 채보 횟수: {}번 (한국 시간 자정에 다시 채워져요)", n));
+    }
     let id = created.get("job_id").and_then(|v| v.as_str()).ok_or("채보 서버가 작업 번호를 주지 않았습니다")?.to_string();
     let cancel = |ag: &ureq::Agent| {
         let _ = ag.delete(&format!("{}/api/v1/jobs/{}", base, id)).call();

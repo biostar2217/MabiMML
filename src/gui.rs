@@ -397,8 +397,6 @@ pub struct App {
     audio_mode: crate::audio::AudioMode,
     /// 음원 채보 뒤 AI 다듬기 (설정 audio_ai, 기본 끔)
     audio_ai: bool,
-    /// 고품질 채보 서버 주소 (설정 ss2_server_url, 비어 있으면 끔)
-    ss2_url: String,
     default_saved: Saved,
     update_on_start: bool,
     song: Option<Song>,
@@ -548,7 +546,6 @@ impl App {
             other: Other::default(),
             audio_mode: crate::audio::AudioMode::from_key(config::load().get("audio_mode").and_then(|v| v.as_str()).unwrap_or("piano")),
             audio_ai: config::load().get("audio_ai").and_then(|v| v.as_bool()).unwrap_or(false),
-            ss2_url: config::load().get(crate::audio_server::CFG_SERVER).and_then(|v| v.as_str()).unwrap_or("").to_string(),
             update_on_start: updater::auto_check_enabled(&config::load()),
             song: None,
             path: String::new(),
@@ -2981,7 +2978,7 @@ impl App {
             if ui.button("유튜브 링크…").on_hover_text("유튜브 링크를 붙여넣으면 소리를 받아 위 '음원' 방식으로 채보합니다").clicked() {
                 self.yt_open = true;
             }
-            ui.checkbox(&mut self.other.re_ocr, "다시 인식").on_hover_text("PDF 악보를 열 때 예전 인식 결과를 쓰지 않고 새로 인식합니다");
+            ui.checkbox(&mut self.other.re_ocr, "PDF 다시 인식").on_hover_text("악보 PDF·그림을 열 때 예전 인식 결과를 쓰지 않고 처음부터 다시 인식합니다 (음원·MIDI에는 영향 없음)");
             let mut am = self.audio_mode;
             egui::ComboBox::from_id_salt("audio_mode")
                 .selected_text(format!("음원: {}", am.label()))
@@ -2992,7 +2989,7 @@ impl App {
                     }
                 })
                 .response
-                .on_hover_text("음원(mp3·m4a·wav 등)·유튜브 링크의 채보 방식. 피아노 곡: 피아노 전용 모델. 노래·밴드: 소리를 나눠 멜로디·화음·베이스(또는 원곡 악기별 합주). 고품질(서버): 채보 서버가 멜로디·코드 악보를 만들어 줌 — 설정에 서버 주소 필요, 대기 순번이 있을 수 있음. 일반: 어떤 악기든 빠르게");
+                .on_hover_text("음원(mp3·m4a·wav 등)·유튜브 링크의 채보 방식. 피아노 곡: 피아노 전용 모델. 노래·밴드: 소리를 나눠 멜로디·화음·베이스(또는 원곡 악기별 합주). 고품질(서버): 채보 서버가 멜로디·코드 악보를 만들어 줌 — 하루 10곡까지, 대기 순번이 있을 수 있음. 일반: 어떤 악기든 빠르게");
             if am == crate::audio::AudioMode::Song {
                 let mut ai = self.audio_ai;
                 if ui.checkbox(&mut ai, "AI 다듬기").on_hover_text("멜로디 라인 유지로 채보한 뒤 Claude(남븝 서버 중계)로 편곡을 한 번 더 다듬습니다. 시간이 더 걸리고 결과가 조금씩 다를 수 있어요").changed() {
@@ -3040,15 +3037,6 @@ impl App {
                         self.pick_audiveris();
                         ui.close_menu();
                     }
-                    ui.horizontal(|ui| {
-                        ui.label("고품질 채보 서버 주소");
-                        let r = ui.add(egui::TextEdit::singleline(&mut self.ss2_url).desired_width(220.0).hint_text("http://주소:포트 (비우면 끔)"));
-                        if r.lost_focus() {
-                            let mut cfg = config::load();
-                            cfg.insert(crate::audio_server::CFG_SERVER.into(), json!(self.ss2_url.trim()));
-                            config::save(&cfg);
-                        }
-                    });
                     if ui.button("음원 채보 모델 출처·라이선스").clicked() {
                         self.info("음원 채보 모델 출처·라이선스", crate::audio::MODEL_CREDITS);
                         ui.close_menu();
@@ -3668,11 +3656,11 @@ impl App {
             nickname: self.fb_nick.clone(),
             kind: feedback::kind_value(&self.fb_kind).to_string(),
             message: self.fb_text.clone(),
-            contact: self.fb_contact.clone(),
+            // 답장은 게시판 안에서 하므로 받을 곳은 보내지 않음 (서버에서 선택 항목)
+            contact: String::new(),
             song: if attach { base_name(&self.path) } else { String::new() },
             mml: if attach { self.score_texts.join("\n\n") } else { String::new() },
         };
-        config::set(feedback::CFG_CONTACT, json!(self.fb_contact.trim()));
         config::set(feedback::CFG_NICK, json!(self.fb_nick.trim()));
         self.fb_status.clear();
         let (tx, rx) = channel();
@@ -3903,17 +3891,6 @@ impl App {
             ui.label("분류");
             let labels: Vec<&str> = feedback::KINDS.iter().map(|(_, l)| *l).collect();
             Self::combo(ui, "fb_kind", &mut self.fb_kind, &labels, 100.0);
-            ui.end_row();
-            ui.label("답장 받을 곳");
-            ui.horizontal(|ui| {
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.fb_contact)
-                        .desired_width(240.0)
-                        .char_limit(feedback::MAX_CONTACT)
-                        .hint_text(RichText::new("선택: 이메일, 디스코드, 게임 닉네임").color(p.line)),
-                );
-                ui.label(RichText::new("제작자만 봐요").size(12.0).color(p.muted));
-            });
             ui.end_row();
         });
         ui.add_space(6.0);

@@ -120,8 +120,6 @@ pub const MODEL_CREDITS: &str = "음원 채보 기능은 아래 모델·도구�
 • 유튜브 받기: yt-dlp (Unlicense), 처음 쓸 때 공식 GitHub에서 받음.\n\
 • 고품질(서버): SheetSage2 (m-a-p, CC BY-NC 4.0) + MERT-v2 (CC BY-NC 4.0), 채보 서버에서 실행. 보낸 음원과 결과는 전달 뒤 서버에서 지움.\n\n\
 이 앱은 무료·비상업 프로그램입니다. 각 모델의 저작권은 원 저작자에게 있습니다.";
-/// 모델·실행기를 받는 곳 (MabiMML GitHub 의 시험판 릴리스, 앱 업데이트 확인에는 안 걸림)
-pub const MODELS_URL: &str = "https://github.com/biostar2217/MabiMML/releases/download/audio-models-v1/";
 
 /// (파일 이름, 바이트 수)
 const MODEL_SIZES: [(&str, u64); 13] = [
@@ -141,7 +139,7 @@ const MODEL_SIZES: [(&str, u64); 13] = [
 ];
 
 fn need_files(mode: AudioMode) -> Vec<&'static str> {
-    let mut v = vec!["onnxruntime.dll", "msvcp140.dll", "msvcp140_1.dll", "vcruntime140.dll", "vcruntime140_1.dll", "mel_spectrogram.onnx", "beat_this_small.onnx"];
+    let mut v = vec!["onnxruntime.dll", "msvcp140.dll", "msvcp140_1.dll", "vcruntime140.dll", "vcruntime140_1.dll"];
     match mode {
         AudioMode::Piano => v.push("piano.onnx"),
         AudioMode::General => v.push("basic_pitch.onnx"),
@@ -152,17 +150,82 @@ fn need_files(mode: AudioMode) -> Vec<&'static str> {
     v
 }
 
-/// 없는 파일을 받아 둔다 (처음 한 번). 받는 동안 진행 막대에 MB 를 보여 줌
+/// 있으면 쓰고, 못 받아도 채보는 되는 보조 파일 (박·마디 찾기)
+const OPTIONAL_FILES: [&str; 2] = ["mel_spectrogram.onnx", "beat_this_small.onnx"];
+
+/// 모델은 채보 서버(57 PC)에서 받는다: GET {서버}/api/v1/models/{파일명}, 헤더 X-Sha256 로 확인
+fn model_url(name: &str) -> String {
+    // 시험용: MABIMML_MODELS_URL 로 받는 곳 바꾸기
+    if let Ok(base) = std::env::var("MABIMML_MODELS_URL") {
+        return format!("{}{}", base, name);
+    }
+    format!("{}/api/v1/models/{}", crate::audio_server::server_url(), name)
+}
+fn download_one(agent: &ureq::Agent, dir: &Path, name: &str, prog: Option<&Arc<Progress>>, done: u64, total: u64) -> Result<u64, String> {
+    let size = MODEL_SIZES.iter().find(|m| m.0 == name).map(|m| m.1).unwrap_or(0);
+    let resp = agent.get(&model_url(name)).call().map_err(|e| format!("{} 을 받지 못했습니다 ({})", name, e))?;
+    let want_sha = resp.header("X-Sha256").map(|s| s.trim().to_lowercase());
+    use sha2::Digest;
+    let mut hasher = sha2::Sha256::new();
+    let tmp = dir.join(format!("{}.part", name));
+    let mut f = std::fs::File::create(&tmp).map_err(|e| e.to_string())?;
+    let mut r = resp.into_reader();
+    let mut buf = vec![0u8; 1 << 16];
+    let mut got: u64 = 0;
+    loop {
+        use std::io::{Read, Write};
+        if prog.is_some_and(|p| p.is_cancelled()) {
+            drop(f);
+            let _ = std::fs::remove_file(&tmp);
+            return Err("취소했습니다".into());
+        }
+        let k = r.read(&mut buf).map_err(|e| format!("{} 받는 중 끊김: {}", name, e))?;
+        if k == 0 {
+            break;
+        }
+        f.write_all(&buf[..k]).map_err(|e| e.to_string())?;
+        hasher.update(&buf[..k]);
+        got += k as u64;
+        if let Some(p) = prog {
+            if total > 0 {
+                p.set(Some((done + got) as f64 / total as f64), Some(&format!("모델 받는 중 {}/{}MB", (done + got) / 1_000_000, total / 1_000_000)));
+            }
+        }
+    }
+    drop(f);
+    if size > 0 && got != size {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("{} 크기가 맞지 않습니다 ({} / {}). 다시 시도해 주세요", name, got, size));
+    }
+    if let Some(w) = want_sha {
+        let h: String = hasher.finalize().iter().map(|b| format!("{:02x}", b)).collect();
+        if !w.is_empty() && h != w {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(format!("{} 확인값이 맞지 않습니다. 다시 시도해 주세요", name));
+        }
+    }
+    let dst = dir.join(name);
+    let _ = std::fs::remove_file(&dst);
+    std::fs::rename(&tmp, &dst).map_err(|e| e.to_string())?;
+    Ok(got)
+}
+
+/// 없는 파일을 받아 둔다 (처음 한 번). 꼭 필요한 파일을 못 받으면 넣을 폴더와 파일을 알려 주고,
+/// 보조 파일(박 찾기)은 못 받아도 건너뛴다
 pub fn ensure_files(mode: AudioMode, prog: Option<&Arc<Progress>>, log: Log) -> Result<(), String> {
-    let miss: Vec<&str> = missing_files(mode);
-    if miss.is_empty() {
+    let req: Vec<&str> = missing_files(mode);
+    let opt: Vec<&str> = if mode == AudioMode::Server { vec![] } else { OPTIONAL_FILES.iter().copied().filter(|n| find_file(n).is_none()).collect() };
+    if req.is_empty() && opt.is_empty() {
         return Ok(());
     }
     let size = |n: &str| MODEL_SIZES.iter().find(|m| m.0 == n).map(|m| m.1).unwrap_or(0);
-    let total: u64 = miss.iter().map(|n| size(n)).sum();
-    if let Some(l) = log {
-        l(&format!("음원 기능 처음 준비: 필요한 파일 {}개 받는 중 (약 {}MB, 한 번만)", miss.len(), total / 1_000_000));
-    }
+    let total: u64 = req.iter().chain(opt.iter()).map(|n| size(n)).sum();
+    let say = |m: &str| {
+        if let Some(l) = log {
+            l(m);
+        }
+    };
+    say(&format!("음원 기능 처음 준비: 필요한 파일 {}개 받는 중 (약 {}MB, 한 번만)", req.len() + opt.len(), total / 1_000_000));
     let dir = crate::config::home().join(".mabimml-rs-audio");
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let mut b = ureq::AgentBuilder::new().timeout_connect(std::time::Duration::from_secs(20)).user_agent("MabiMML");
@@ -171,51 +234,30 @@ pub fn ensure_files(mode: AudioMode, prog: Option<&Arc<Progress>>, log: Log) -> 
     }
     let agent = b.build();
     let mut done: u64 = 0;
-    for name in miss {
-        // 시험용: MABIMML_MODELS_URL 로 받는 곳 바꾸기
-        let base = std::env::var("MABIMML_MODELS_URL").unwrap_or_else(|_| MODELS_URL.to_string());
-        let url = format!("{}{}", base, name);
-        let resp = agent.get(&url).call().map_err(|e| format!("{} 을 받지 못했습니다: {}", name, e))?;
-        let tmp = dir.join(format!("{}.part", name));
-        let mut f = std::fs::File::create(&tmp).map_err(|e| e.to_string())?;
-        let mut r = resp.into_reader();
-        let mut buf = vec![0u8; 1 << 16];
-        let mut got: u64 = 0;
-        loop {
-            use std::io::{Read, Write};
-            if let Some(p) = prog {
-                if p.is_cancelled() {
-                    drop(f);
-                    let _ = std::fs::remove_file(&tmp);
-                    return Err("취소했습니다".into());
-                }
-            }
-            let k = r.read(&mut buf).map_err(|e| format!("{} 받는 중 끊김: {}", name, e))?;
-            if k == 0 {
-                break;
-            }
-            f.write_all(&buf[..k]).map_err(|e| e.to_string())?;
-            got += k as u64;
-            if let Some(p) = prog {
-                if total > 0 {
-                    p.set(Some((done + got) as f64 / total as f64), Some(&format!("모델 받는 중 {}/{}MB", (done + got) / 1_000_000, total / 1_000_000)));
-                }
+    for name in &req {
+        match download_one(&agent, &dir, name, prog, done, total) {
+            Ok(n) => done += n,
+            Err(e) if e == "취소했습니다" => return Err(e),
+            Err(e) => {
+                let still: Vec<&str> = missing_files(mode);
+                return Err(format!(
+                    "{}\n\n음원 채보에 필요한 파일을 자동으로 받지 못했습니다. 아래 파일을 받아\n{}\n폴더에 넣은 뒤 다시 해 보세요:\n{}",
+                    e,
+                    dir.display(),
+                    still.join(", ")
+                ));
             }
         }
-        drop(f);
-        let want = size(name);
-        if want > 0 && got != want {
-            let _ = std::fs::remove_file(&tmp);
-            return Err(format!("{} 크기가 맞지 않습니다 ({} / {}). 다시 시도해 주세요", name, got, want));
+    }
+    for name in &opt {
+        match download_one(&agent, &dir, name, prog, done, total) {
+            Ok(n) => done += n,
+            Err(e) if e == "취소했습니다" => return Err(e),
+            Err(e) => say(&format!("{} — 박·마디 찾기는 건너뜁니다", e)),
         }
-        let dst = dir.join(name);
-        let _ = std::fs::remove_file(&dst);
-        std::fs::rename(&tmp, &dst).map_err(|e| e.to_string())?;
-        done += got;
     }
     Ok(())
 }
-
 pub fn missing_files(mode: AudioMode) -> Vec<&'static str> {
     if mode == AudioMode::Server {
         return vec![];
