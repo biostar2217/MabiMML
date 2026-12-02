@@ -633,8 +633,13 @@ fn restrike_at_bars(notes: &[ANote], bar: f64) -> Vec<ANote> {
 
 /// 서버가 베이스·드럼도 채보해 준 경우(밴드 곡 고품질, 서버 v3 'backing'): (베이스 음, 드럼 타격, 크기 흐름)
 /// 형식: {"bass": [[시작초, 끝초, 음높이, 세기], ...], "drums": [[초, GM 번호, 세기], ...], "levels": {"hop":0.5, "vocal":[...], ...}}
-fn parse_backing(res: &Value) -> Option<(Vec<ANote>, Vec<(f64, f64, u8)>, Option<crate::audio::Envs>)> {
+type Shares = Option<(f64, f64, (f64, f64, f64))>;
+
+fn parse_backing(res: &Value) -> Option<(Vec<ANote>, Vec<(f64, f64, u8)>, Option<crate::audio::Envs>, Shares)> {
     let b = res.get("backing")?;
+    if b.get("error").is_some() {
+        return None;
+    }
     let num = |v: &Value, i: usize| v.get(i).and_then(|x| x.as_f64());
     let bass: Vec<ANote> = b
         .get("bass")
@@ -686,7 +691,12 @@ fn parse_backing(res: &Value) -> Option<(Vec<ANote>, Vec<(f64, f64, u8)>, Option
         }
         (!out.is_empty()).then_some(out)
     });
-    Some((bass, hits, envs))
+    // 서버가 잰 소리 비율 (앱의 bass_share·drum_share·반주 비율과 같은 뜻)
+    let shares = b.get("share").map(|s| {
+        let g = |k: &str| s.get(k).and_then(|v| v.as_f64()).unwrap_or(0.0);
+        (g("bass"), g("drums"), (g("guitar"), g("piano"), g("other")))
+    });
+    Some((bass, hits, envs, shares))
 }
 
 /// 같은 때 시작하는 코드 음은 위에서 3개만 (네 음 코드의 맨 아래 음은 베이스가 맡으므로 빼서 한 사람 3파트에 들게)
@@ -869,15 +879,19 @@ pub fn transcribe_band(path: &str, prog: Option<&Arc<Progress>>, log: Log) -> Re
     let (parts, grid) = result_to_parts(&res)?;
     // 서버가 베이스·드럼까지 채보해 줬으면(더 정확한 분리·채보) 그걸 쓰고, 크기 흐름은 서버 값 → 내 PC 값 순
     let local = match parse_backing(&res) {
-        Some((bass, hits, envs)) => {
+        Some((bass, hits, envs, shares)) => {
             say(&format!("서버가 베이스 {}음·드럼 {}타를 채보해 줌 (내 PC 결과 대신 씀)", bass.len(), hits.len()));
             let (accomp, local_envs) = match &local {
                 Ok(b) => (b.accomp, b.envs.clone()),
                 Err(_) => ((0.0, 0.0, 0.0), Vec::new()),
             };
+            let (bass_share, drum_share, accomp) = match shares {
+                Some((b, d, a)) => (b, d, if a.0 + a.1 + a.2 > 0.0 { a } else { accomp }),
+                None => (if bass.is_empty() { 0.0 } else { 1.0 }, if hits.is_empty() { 0.0 } else { 1.0 }, accomp),
+            };
             Ok(crate::audio::BandBacking {
-                bass_share: if bass.is_empty() { 0.0 } else { 1.0 },
-                drum_share: if hits.is_empty() { 0.0 } else { 1.0 },
+                bass_share,
+                drum_share,
                 bass,
                 hits,
                 accomp,
@@ -972,7 +986,7 @@ mod tests {
     #[test]
     fn backing_from_server() {
         let r = json!({"backing": {"bass": [[1.0, 1.5, 40, 100], [2.0, 1.0, 40, 100]], "drums": [[1.0, 36, 120], [1.5, 40, 90], [2.0, 46, 60], [2.5, 49, 100], [3.0, 200, 1]], "levels": {"hop": 0.5, "bass": [0.1, 0.2]}}});
-        let (b, d, e) = parse_backing(&r).unwrap();
+        let (b, d, e, _) = parse_backing(&r).unwrap();
         assert_eq!(b.len(), 1);
         assert_eq!(d.iter().map(|x| x.2).collect::<Vec<_>>(), vec![36, 38, 42, 49]);
         assert_eq!(e.unwrap()[0].0, "bass");
