@@ -27,25 +27,30 @@ pub enum AudioMode {
     Piano,
     /// 그 밖의 악기 한 덩어리: Basic Pitch (빠름)
     General,
+    /// 노래·밴드 곡: Demucs 로 보컬·베이스·나머지를 나눈 뒤 따로 채보 (느림)
+    Song,
 }
 
 impl AudioMode {
-    pub const ALL: [AudioMode; 2] = [AudioMode::Piano, AudioMode::General];
+    pub const ALL: [AudioMode; 3] = [AudioMode::Piano, AudioMode::Song, AudioMode::General];
     pub fn label(self) -> &'static str {
         match self {
             AudioMode::Piano => "피아노 곡 (정확)",
             AudioMode::General => "일반 (빠름)",
+            AudioMode::Song => "노래·밴드 곡",
         }
     }
     pub fn key(self) -> &'static str {
         match self {
             AudioMode::Piano => "piano",
             AudioMode::General => "general",
+            AudioMode::Song => "song",
         }
     }
     pub fn from_key(s: &str) -> AudioMode {
         match s {
             "general" => AudioMode::General,
+            "song" => AudioMode::Song,
             _ => AudioMode::Piano,
         }
     }
@@ -96,14 +101,18 @@ pub fn missing_files(mode: AudioMode) -> Vec<&'static str> {
     need.push(match mode {
         AudioMode::Piano => "piano.onnx",
         AudioMode::General => "basic_pitch.onnx",
+        AudioMode::Song => "htdemucs_core.onnx",
     });
+    if mode == AudioMode::Song {
+        need.push("basic_pitch.onnx");
+    }
     need.into_iter().filter(|n| find_file(n).is_none()).collect()
 }
 
 // ---------------------------------------------------------------- 소리 읽기
 
-/// 파일을 읽어 모노 f32 와 샘플레이트로
-pub fn decode_file(path: &str) -> Result<(Vec<f32>, u32), String> {
+/// 파일을 읽어 [왼쪽, 오른쪽] f32 와 샘플레이트로 (모노 파일은 같은 소리 두 개)
+pub fn decode_file(path: &str) -> Result<([Vec<f32>; 2], u32), String> {
     use symphonia::core::audio::SampleBuffer;
     use symphonia::core::codecs::DecoderOptions;
     use symphonia::core::errors::Error as SErr;
@@ -132,7 +141,8 @@ pub fn decode_file(path: &str) -> Result<(Vec<f32>, u32), String> {
     let mut dec = symphonia::default::get_codecs()
         .make(&track.codec_params, &DecoderOptions::default())
         .map_err(|e| format!("이 소리 형식은 읽을 수 없습니다 ({}). mp3·m4a·wav·flac·ogg 를 써 주세요", e))?;
-    let mut mono: Vec<f32> = Vec::new();
+    let mut left: Vec<f32> = Vec::new();
+    let mut right: Vec<f32> = Vec::new();
     let mut sbuf: Option<SampleBuffer<f32>> = None;
     loop {
         let packet = match format.next_packet() {
@@ -158,7 +168,8 @@ pub fn decode_file(path: &str) -> Result<(Vec<f32>, u32), String> {
                 sb.copy_interleaved_ref(buf);
                 let ch = spec.channels.count().max(1);
                 for fr in sb.samples().chunks(ch) {
-                    mono.push(fr.iter().sum::<f32>() / ch as f32);
+                    left.push(fr[0]);
+                    right.push(if ch > 1 { fr[1] } else { fr[0] });
                 }
             }
             Err(SErr::DecodeError(_)) => continue,
@@ -166,10 +177,10 @@ pub fn decode_file(path: &str) -> Result<(Vec<f32>, u32), String> {
             Err(e) => return Err(format!("소리 읽기 실패: {}", e)),
         }
     }
-    if sr == 0 || mono.is_empty() {
+    if sr == 0 || left.is_empty() {
         return Err("소리가 비어 있습니다".into());
     }
-    Ok((mono, sr))
+    Ok(([left, right], sr))
 }
 
 fn gcd(a: u64, b: u64) -> u64 {
@@ -862,9 +873,18 @@ pub fn transcribe_parts(path: &str, mode: AudioMode, prog: Option<&Arc<Progress>
         }
     };
     say("소리 파일 읽는 중");
-    let (pcm, sr) = decode_file(path)?;
+    let (lr, sr) = decode_file(path)?;
+    let pcm: Vec<f32> = lr[0].iter().zip(lr[1].iter()).map(|(a, b)| (a + b) * 0.5).collect();
     let secs = pcm.len() as f64 / sr as f64;
     say(&format!("소리 {:.0}초 읽음, 채보 준비 중", secs));
+    if let Some(p) = prog {
+        let per_sec = match mode {
+            AudioMode::Piano => 0.35,
+            AudioMode::General => 0.03,
+            AudioMode::Song => 1.0,
+        };
+        p.stage(0, Some((secs * per_sec).max(1.0)), "");
+    }
     match mode {
         AudioMode::Piano => {
             let a = resample(&pcm, sr, PT_SR);
@@ -878,6 +898,7 @@ pub fn transcribe_parts(path: &str, mode: AudioMode, prog: Option<&Arc<Progress>
             let notes = bp_notes(&out, &BpParams::default());
             Ok(vec![Part { name: "Audio".into(), program: 0, notes, pedals: vec![] }])
         }
+        AudioMode::Song => song_parts(&lr, sr, prog, log),
     }
 }
 
@@ -898,6 +919,75 @@ pub fn transcribe_to_smf(path: &str, mode: AudioMode, prog: Option<&Arc<Progress
     Ok(smf)
 }
 
+// ---------------------------------------------------------------- 노래·밴드 곡
+
+/// 겹치는 음 가운데 가장 높은(top) 또는 낮은 음만 남겨 한 줄로
+pub fn skyline(mut notes: Vec<ANote>, top: bool) -> Vec<ANote> {
+    notes.sort_by(|a, b| {
+        a.start.partial_cmp(&b.start).unwrap().then(if top { b.pitch.cmp(&a.pitch) } else { a.pitch.cmp(&b.pitch) })
+    });
+    let mut out: Vec<ANote> = Vec::new();
+    for n in notes {
+        if let Some(prev) = out.last_mut() {
+            if n.start < prev.end - 0.03 {
+                let better = if top { n.pitch > prev.pitch } else { n.pitch < prev.pitch };
+                if better {
+                    prev.end = n.start;
+                    if prev.end - prev.start < 0.06 {
+                        out.pop();
+                    }
+                    out.push(n);
+                }
+                continue;
+            }
+        }
+        out.push(n);
+    }
+    out.into_iter().filter(|n| n.end - n.start >= 0.08).collect()
+}
+
+fn song_parts(lr: &[Vec<f32>; 2], sr: u32, prog: Option<&Arc<Progress>>, log: Log) -> Result<Vec<Part>, String> {
+    let say = |m: &str| {
+        if let Some(l) = log {
+            l(m);
+        }
+    };
+    say("소리 나누기 준비 중 (보컬·베이스·나머지)");
+    let st: [Vec<f32>; 2] = [resample(&lr[0], sr, crate::audio_sep::SR), resample(&lr[1], sr, crate::audio_sep::SR)];
+    let mut sess = open_session("htdemucs_core.onnx")?;
+    let stems = crate::audio_sep::separate(&mut sess, &st, prog)?;
+    drop(sess);
+    if let Some(d) = std::env::var_os("MABIMML_AUDIO_STEMS") {
+        // 시험용: 나눈 소리 저장 (32비트 실수 wav 대신 원시 f32 모노)
+        for (i, name) in crate::audio_sep::SOURCES.iter().enumerate() {
+            let mono: Vec<u8> = stems[i][0].iter().zip(stems[i][1].iter()).flat_map(|(a, b)| ((a + b) * 0.5).to_le_bytes()).collect();
+            let _ = std::fs::write(Path::new(&d).join(format!("{}.f32", name)), mono);
+        }
+    }
+    // (이름, 소리 번호, 악기, 한 줄로, 설정)
+    let plan: [(&str, usize, u8, Option<bool>, BpParams); 3] = [
+        ("Vocal", 3, 73, Some(true), BpParams { onset_thresh: 0.4, frame_thresh: 0.3, min_note_ms: 80.0, min_hz: Some(90.0), max_hz: Some(1100.0), melodia: true }),
+        ("Other", 2, 0, None, BpParams { min_note_ms: 100.0, ..BpParams::default() }),
+        ("Bass", 1, 33, Some(false), BpParams { min_note_ms: 100.0, max_hz: Some(400.0), ..BpParams::default() }),
+    ];
+    let mut parts = Vec::new();
+    for (k, (name, si, program, mono, params)) in plan.iter().enumerate() {
+        if let Some(p) = prog {
+            p.check().map_err(|_| "취소했습니다".to_string())?;
+            p.set(Some(0.97), Some(&format!("{} 채보 중 ({}/3)", name, k + 1)));
+        }
+        let m: Vec<f32> = stems[*si][0].iter().zip(stems[*si][1].iter()).map(|(a, b)| (a + b) * 0.5).collect();
+        let a = resample(&m, crate::audio_sep::SR, BP_SR);
+        let out = bp_infer(&a, None)?;
+        let mut notes = bp_notes(&out, params);
+        if let Some(top) = mono {
+            notes = skyline(notes, *top);
+        }
+        say(&format!("{}: 음 {}개", name, notes.len()));
+        parts.push(Part { name: name.to_string(), program: *program, notes, pedals: vec![] });
+    }
+    Ok(parts)
+}
 #[cfg(test)]
 mod tests {
     use super::*;

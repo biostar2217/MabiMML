@@ -45,6 +45,7 @@ arboard = { version = "3", default-features = false }
 image = { version = "0.25", default-features = false, features = ["png", "ico"] }
 webbrowser = "1"
 ort = { version = "=2.0.0-rc.12", default-features = false, features = ["std", "load-dynamic", "api-24"] }
+realfft = "3"
 symphonia = { version = "0.5", default-features = false, features = ["mp3", "aac", "isomp4", "wav", "pcm", "flac", "ogg", "vorbis"] }
 
 [target.'cfg(windows)'.dependencies]

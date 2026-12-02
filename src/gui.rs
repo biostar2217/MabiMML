@@ -393,6 +393,8 @@ pub struct App {
     pal: Palette,
     saved: Saved,
     other: Other,
+    /// 음원 파일 채보 방식 (설정 파일 audio_mode 에 기억)
+    audio_mode: crate::audio::AudioMode,
     default_saved: Saved,
     update_on_start: bool,
     song: Option<Song>,
@@ -535,6 +537,7 @@ impl App {
             default_saved: Saved::default(),
             saved,
             other: Other::default(),
+            audio_mode: crate::audio::AudioMode::from_key(config::load().get("audio_mode").and_then(|v| v.as_str()).unwrap_or("piano")),
             update_on_start: updater::auto_check_enabled(&config::load()),
             song: None,
             path: String::new(),
@@ -748,7 +751,8 @@ impl App {
     fn open_file(&mut self) {
         let picked = rfd::FileDialog::new()
             .set_title("변환할 파일 선택")
-            .add_filter("MIDI / MusicXML / 악보 PDF / MML", &["mid", "midi", "musicxml", "xml", "mxl", "pdf", "png", "jpg", "jpeg", "tif", "tiff", "bmp", "txt", "mml"])
+            .add_filter("MIDI / MusicXML / 악보 PDF / MML / 음원", &["mid", "midi", "musicxml", "xml", "mxl", "pdf", "png", "jpg", "jpeg", "tif", "tiff", "bmp", "txt", "mml", "mp3", "m4a", "aac", "mp4", "wav", "flac", "ogg", "oga"])
+            .add_filter("음원 (mp3·m4a·wav·flac·ogg)", &["mp3", "m4a", "aac", "mp4", "wav", "flac", "ogg", "oga"])
             .add_filter("모든 파일", &["*"])
             .pick_file();
         if let Some(p) = picked {
@@ -761,11 +765,11 @@ impl App {
             .iter()
             .filter(|f| {
                 let e = crate::omr::ext_of(f);
-                OPEN_EXTS.contains(&e.as_str()) || e == ".mml"
+                OPEN_EXTS.contains(&e.as_str()) || e == ".mml" || crate::audio::is_audio_ext(&e)
             })
             .collect();
         if usable.is_empty() {
-            self.info("안내", "MIDI, MusicXML(.mxl), 악보 PDF/이미지, MML 텍스트 파일만 열 수 있습니다");
+            self.info("안내", "MIDI, MusicXML(.mxl), 악보 PDF/이미지, MML 텍스트, 음원(mp3·m4a·wav 등) 파일만 열 수 있습니다");
             return;
         }
         let first = usable[0].clone();
@@ -784,7 +788,11 @@ impl App {
         self.status.clear();
         let re_ocr = self.other.re_ocr;
         let omr_new = will_recognize(path, true, re_ocr);
-        let prog = if omr_new {
+        let is_audio = crate::audio::is_audio_ext(&crate::omr::ext_of(path));
+        let audio_mode = self.audio_mode;
+        let prog = if is_audio {
+            Progress::new(&["음원 채보 중", "MML 만드는 중"], Some(&[90.0, 10.0]))
+        } else if omr_new {
             Progress::new(&["PDF 인식 중", "악보 읽는 중", "MML 만드는 중"], Some(&[90.0, 4.0, 6.0]))
         } else {
             Progress::new(&["파일 읽는 중", "MML 만드는 중"], Some(&[25.0, 75.0]))
@@ -800,14 +808,14 @@ impl App {
             let log = move |m: &str| {
                 let _ = ltx.lock().unwrap().send(m.to_string());
             };
-            let opts = LoadOpts { re_ocr, progress: Some(p2.clone()), log: Some(&log), ..Default::default() };
+            let opts = LoadOpts { re_ocr, audio_mode, progress: Some(p2.clone()), log: Some(&log), ..Default::default() };
             let r = load_song(&path2, &opts);
             let msg = match r {
                 Ok(song) => {
                     if p2.is_cancelled() {
                         LoadMsg::Cancelled
                     } else {
-                        if !omr_new {
+                        if !omr_new && !is_audio {
                             remember_read_speed(&path2, started.elapsed().as_secs_f64());
                         }
                         LoadMsg::Loaded(song)
@@ -2942,10 +2950,27 @@ impl App {
 
     fn top_row(&mut self, ui: &mut Ui) {
         ui.horizontal(|ui| {
-            if self.accent(ui, "파일 열기…").on_hover_text("MIDI, MusicXML, 악보 PDF·그림, MML 텍스트. 창에 끌어다 놓아도 됩니다").clicked() {
+            if self.accent(ui, "파일 열기…").on_hover_text("MIDI, MusicXML, 악보 PDF·그림, MML 텍스트, 음원(mp3·m4a·wav 등). 창에 끌어다 놓아도 됩니다").clicked() {
                 self.open_file();
             }
             ui.checkbox(&mut self.other.re_ocr, "다시 인식").on_hover_text("PDF 악보를 열 때 예전 인식 결과를 쓰지 않고 새로 인식합니다");
+            let mut am = self.audio_mode;
+            egui::ComboBox::from_id_salt("audio_mode")
+                .selected_text(format!("음원: {}", am.label()))
+                .width(150.0)
+                .show_ui(ui, |ui| {
+                    for m in crate::audio::AudioMode::ALL {
+                        ui.selectable_value(&mut am, m, m.label());
+                    }
+                })
+                .response
+                .on_hover_text("음원(mp3·m4a·wav 등)을 열 때 채보 방식. 피아노 곡: 피아노 전용 모델로 정확하게(1분에 20초쯤). 일반: 어떤 악기든 빠르게, 덜 정확");
+            if am != self.audio_mode {
+                self.audio_mode = am;
+                let mut cfg = config::load();
+                cfg.insert("audio_mode".into(), json!(am.key()));
+                config::save(&cfg);
+            }
             ui.menu_button("MML 넣기 ▼", |ui| {
                 if ui.button("클립보드에서 MML 읽기").clicked() {
                     self.paste_mobile();
