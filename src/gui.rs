@@ -50,7 +50,7 @@ pub const ENSEMBLE_BY: [&str; 2] = ["음 높이로 나누기", "원곡 악기별
 /// 듣기 범위
 const LISTEN_PLAYER: usize = 0;
 pub const SUSTAIN_LABELS: [(&str, &str); 3] = [("모든 음 늘리기", "all"), ("베이스만 늘리기", "bass"), ("끄기", "off")];
-const AI_HINT: &str = "예: '조금 빠르게, 한 옥타브 낮춰서 피아노로', '화음2가 너무 길어 한 장에 맞춰줘'";
+const AI_HINT: &str = "예: 조금 빠르게, 한 옥타브 낮춰서 피아노로 / 화음2가 길어 한 장에 맞춰줘";
 const FILE_HINT: &str = "파일을 열거나 창에 끌어다 놓으세요";
 pub const CFG_CONVERT_SPEED: &str = "convert_sec_per_k_notes";
 pub const DEFAULT_CONVERT_SEC_PER_K_NOTES: f64 = 0.3;
@@ -427,6 +427,10 @@ pub struct App {
     // 음원·유튜브 채보 창
     yt_open: bool,
     yt_url: String,
+    /// 채보 창 안에 보여 줄 안내 (링크·파일 없이 시작을 눌렀을 때 등)
+    yt_err: String,
+    /// 트랙 배정 칸을 펼쳤는지
+    tracks_open: bool,
     audio_file: String,
     // 직접 입력 창
     direct_open: bool,
@@ -572,12 +576,14 @@ impl App {
             audio_restore: None,
             yt_open: false,
             yt_url: String::new(),
+            yt_err: String::new(),
+            tracks_open: false,
             audio_file: String::new(),
             direct_open: false,
             direct_saved: vec![vec![String::new()], vec![String::new()], vec![String::new()]],
             direct_status: String::new(),
             ai_entry: String::new(),
-            ai_label: AI_HINT.into(),
+            ai_label: String::new(),
             ai_undo: None,
             ai_undo_texts: None,
             edit_sel: None,
@@ -586,7 +592,7 @@ impl App {
             edit_dot: false,
             edit_undo: vec![],
             edit_msg: String::new(),
-            edit_tools: true,
+            edit_tools: false,
             piano_oct: 3,
             mml_cursor: None,
             mml_mark: None,
@@ -955,13 +961,13 @@ impl App {
             self.saved.auto_bass = false;
             self.saved.player_insts.clear();
             self.save_settings();
-            self.load_note = "새 곡이라 합주는 꺼 두었습니다. 필요하면 '연주 맞춤'에서 합주를 켜세요".into();
+            self.load_note = "새 곡이라 합주는 꺼 두었습니다. 필요하면 왼쪽 '합주'에서 켜세요".into();
         }
     }
 
     fn after_convert_notes(&mut self) {
         if self.song.as_ref().map(|s| s.omr_reused).unwrap_or(false) {
-            self.status += " · 기존 인식 결과 사용 (새로 하려면 '다시 인식'을 켜고 파일을 다시 여세요)";
+            self.status += " · 기존 인식 결과 사용 (새로 하려면 설정 ▼에서 'PDF 다시 인식'을 켜고 파일을 다시 여세요)";
         }
         if !self.load_note.is_empty() {
             self.status = format!("{} · {}", self.status, self.load_note);
@@ -1034,7 +1040,7 @@ impl App {
         self.ai_entry.clear();
         self.ai_undo = None;
         self.ai_undo_texts = None;
-        self.ai_label = AI_HINT.into();
+        self.ai_label.clear();
         self.path.clear();
         self.file_label = FILE_HINT.into();
         self.tempo_label.clear();
@@ -1468,7 +1474,8 @@ impl App {
                         (true, true) => "■",
                         (false, true) => "▶",
                     };
-                    if self.accent(ui, label).on_hover_text(if playing { "일시정지 (스페이스): 멈춘 자리에서 다시 들을 수 있어요" } else { "여기서부터 듣기 (스페이스)" }).clicked() {
+                    let what = self.play_label().trim_start_matches("▶ ").to_string();
+                    if self.accent(ui, label).on_hover_text(if playing { "일시정지 (스페이스): 멈춘 자리에서 다시 들을 수 있어요".to_string() } else { format!("여기서부터 듣기 (스페이스) · {}", what) }).clicked() {
                         self.toggle_play();
                     }
                     let (total, bars) = match &self.sheet {
@@ -1530,9 +1537,70 @@ impl App {
                         }
                     }
                     ui.label(RichText::new(if bars > 0 { format!("{} / {}마디", bar_no, bars) } else { "- 마디".into() }).color(p.muted));
-                    ui.checkbox(&mut self.sheet_open, "악보 보기").on_hover_text("끄면 악보 보기를 닫고 재생 줄이 프로그램 아래로 갑니다");
                 });
+                self.listen_row(ui);
             }
+        }
+    }
+
+    /// 재생 줄 아래: 들을 합주자·파트·소리·장 이어 듣기, 악보 고치기·악보 보기 (듣기 조작을 한곳에)
+    fn listen_row(&mut self, ui: &mut Ui) {
+        let players = self.result.as_ref().map(|r| r.players()).unwrap_or_default();
+        let who = self.result.as_ref().and_then(|r| r.scores.get(self.tab)).map(|s| s.player).unwrap_or(0);
+        let (muted_before, listen_before, sound_before) = (self.muted.clone(), self.listen, self.saved.preview_sound.clone());
+        ui.horizontal_wrapped(|ui| {
+            if self.result.is_some() {
+                ui.label("듣기");
+                if !players.is_empty() {
+                    for &pl in &players {
+                        let mut on = !self.muted.contains(&pl);
+                        if ui.checkbox(&mut on, pl.to_string()).on_hover_text(format!("{} 같이 듣기", self.player_name(pl))).changed() {
+                            if on {
+                                self.muted.remove(&pl);
+                            } else {
+                                self.muted.insert(pl);
+                            }
+                        }
+                    }
+                    if ui.small_button("모두").on_hover_text("모든 합주자를 함께 듣기").clicked() {
+                        self.muted.clear();
+                    }
+                    if ui.small_button("보는 사람만").on_hover_text("가운데에서 고른 합주자 한 명만 듣기 (장 단위)").clicked() {
+                        self.muted = players.iter().copied().filter(|&x| x != who).collect();
+                    }
+                }
+                let names = self.listen_names();
+                if self.listen >= names.len() {
+                    self.listen = LISTEN_PLAYER;
+                }
+                wrap_if_short(ui, 120.0);
+                egui::ComboBox::from_id_salt("listen").width(100.0).selected_text(names[self.listen].clone()).show_ui(ui, |ui| {
+                    for (i, n) in names.iter().enumerate() {
+                        ui.selectable_value(&mut self.listen, i, n.clone());
+                    }
+                });
+                wrap_if_short(ui, 170.0);
+                ui.label("소리");
+                Self::combo(ui, "sound", &mut self.saved.preview_sound, &PREVIEW_SOUNDS, 110.0);
+                if self.score_texts.len() > 1 {
+                    ui.checkbox(&mut self.other.play_all, "장 이어 듣기").on_hover_text("여러 장일 때 장을 이어서 듣기");
+                }
+            }
+            if self.sheet_open && self.sheet.is_some() {
+                ui.checkbox(&mut self.edit_tools, RichText::new("악보 고치기").color(self.pal.wine))
+                    .on_hover_text("악보에서 음표를 눌러 고르고 지우기·음 높이·길이를 바꾸거나, 빈 곳을 누르고 건반으로 음을 넣습니다");
+            }
+            ui.checkbox(&mut self.sheet_open, "악보 보기").on_hover_text("끄면 악보 보기를 닫고 재생 줄이 프로그램 아래로 갑니다");
+        });
+        if !players.is_empty() && self.heard_players().is_empty() {
+            ui.label(RichText::new("들을 합주자를 하나 이상 고르세요").size(12.0).color(theme::OVER));
+        }
+        if self.saved.preview_sound != sound_before {
+            self.save_settings();
+        }
+        if (self.muted != muted_before || self.listen != listen_before || self.saved.preview_sound != sound_before) && self.player.is_playing() {
+            self.player.stop();
+            self.toggle_play();
         }
     }
 
@@ -2023,12 +2091,11 @@ impl App {
     /// 악보 보기 아래: 편집 도구와 피아노 건반
     fn edit_bar(&mut self, ui: &mut Ui) {
         let p = self.pal;
+        // 켜고 끄는 칸은 재생 줄 아래 listen_row 에 있다
+        if !self.edit_tools {
+            return;
+        }
         ui.horizontal_wrapped(|ui| {
-            ui.checkbox(&mut self.edit_tools, RichText::new("악보 고치기").font(theme::bold(13.0)).color(p.wine))
-                .on_hover_text("악보에서 음표를 눌러 고르고 지우기·음 높이·길이를 바꾸거나, 빈 곳을 누르고 건반으로 음을 넣습니다");
-            if !self.edit_tools {
-                return;
-            }
             ui.label("넣을 파트");
             for (k, name) in PART_NAMES.iter().enumerate() {
                 let t = RichText::new(*name).color(sheet::PART_COLORS[k]);
@@ -2050,9 +2117,6 @@ impl App {
             }
             ui.checkbox(&mut self.edit_dot, "점");
         });
-        if !self.edit_tools {
-            return;
-        }
         let has_note = self.edit_sel.map(|s| s.note.is_some()).unwrap_or(false);
         ui.horizontal_wrapped(|ui| {
             ui.add_enabled_ui(has_note, |ui| {
@@ -2213,7 +2277,9 @@ impl App {
                     self.sheet_clicked(c);
                 }
                 let tools_top = ui.cursor().top();
-                self.seek_row(ui);
+                if self.result.is_some() {
+                    self.seek_row(ui);
+                }
                 if self.sheet.is_some() {
                     self.edit_bar(ui);
                     self.edit_keys(ui);
@@ -2227,49 +2293,18 @@ impl App {
         }
     }
 
-    /// 합주일 때: 같이 들을 합주자 고르기
+    /// 합주일 때: 여러 합주자를 같이 들으면 악보를 합주자마다 따로 볼지 (들을 합주자 고르기는 재생 줄 아래 listen_row)
     fn hear_row(&mut self, ui: &mut Ui) {
-        let players = self.result.as_ref().map(|r| r.players()).unwrap_or_default();
-        if players.is_empty() {
+        if !self.is_ensemble() || self.heard_players().is_empty() || self.hearing_one() {
             return;
         }
         let p = self.pal;
-        let before = self.muted.clone();
-        let who = self.result.as_ref().and_then(|r| r.scores.get(self.tab)).map(|s| s.player).unwrap_or(0);
-        ui.horizontal_wrapped(|ui| {
-            ui.label(RichText::new("듣기").font(theme::bold(13.0)));
-            for &pl in &players {
-                let mut on = !self.muted.contains(&pl);
-                if ui.checkbox(&mut on, self.player_name(pl)).changed() {
-                    if on {
-                        self.muted.remove(&pl);
-                    } else {
-                        self.muted.insert(pl);
-                    }
-                }
-            }
-            if ui.small_button("전체").on_hover_text("모든 합주자를 함께 듣기").clicked() {
-                self.muted.clear();
-            }
-            if ui.small_button("보는 사람만").on_hover_text("아래에서 고른 합주자 한 명만 듣기 (장 단위)").clicked() {
-                self.muted = players.iter().copied().filter(|&x| x != who).collect();
-            }
+        ui.horizontal(|ui| {
+            ui.checkbox(&mut self.sheet_split, "합주자마다 악보 따로 보기");
+            let note = if self.sheet_split { "고른 합주자를 곡 처음부터 함께 들려줍니다" } else { "고른 합주자를 곡 처음부터 함께 들려줍니다 (악보는 한 보표에 겹쳐 보임)" };
+            ui.label(RichText::new(note).size(12.0).color(p.muted));
         });
-        if self.heard_players().is_empty() {
-            ui.label(RichText::new("들을 합주자를 하나 이상 고르세요").size(12.0).color(theme::OVER));
-        } else if !self.hearing_one() {
-            ui.horizontal(|ui| {
-                ui.checkbox(&mut self.sheet_split, "합주자마다 악보 따로 보기");
-                let note = if self.sheet_split { "고른 합주자를 곡 처음부터 함께 들려줍니다" } else { "고른 합주자를 곡 처음부터 함께 들려줍니다 (악보는 한 보표에 겹쳐 보임)" };
-                ui.label(RichText::new(note).size(12.0).color(p.muted));
-            });
-        }
-        if self.muted != before && self.player.is_playing() {
-            self.player.stop();
-            self.toggle_play();
-        }
     }
-
     /// 화면 번호로 합주자를 뺀다 (설정에 원래 번호로 기억해 다시 변환해도 빠진 채로)
     fn remove_players(&mut self, shown: &[i64]) {
         self.muted.clear(); // 빼면 뒤 번호가 당겨지므로 듣기 선택은 처음부터
@@ -2370,8 +2405,22 @@ impl App {
         }
     }
 
+    /// 화면에서 고친 MML(악보 고치기·MML 칸·AI)을 반영한 결과 (저장은 이것으로)
+    fn edited_result(&self) -> Option<ConvResult> {
+        let mut res = self.result.clone()?;
+        for (s, t) in res.scores.iter_mut().zip(self.score_texts.iter()) {
+            let mut parts = split_clipboard(t.trim());
+            if parts.is_empty() {
+                continue;
+            }
+            parts.resize(s.parts.len().max(parts.len()), String::new());
+            s.parts = parts;
+        }
+        Some(res)
+    }
+
     fn save_text(&mut self) {
-        let Some(res) = &self.result else { return };
+        let Some(res) = self.edited_result() else { return };
         let name = format!("{}_mml.txt", stem(&self.path));
         if let Some(p) = rfd::FileDialog::new().add_filter("텍스트", &["txt"]).set_file_name(&name).save_file() {
             match crate::pyfmt::write_text(&p, res.text() + "\n") {
@@ -2410,7 +2459,7 @@ impl App {
     }
 
     fn save_split(&mut self) {
-        let Some(res) = self.result.clone() else { return };
+        let Some(res) = self.edited_result() else { return };
         if let Some(folder) = rfd::FileDialog::new().set_title("악보를 저장할 폴더 선택").pick_folder() {
             match write_split(&res, &folder.to_string_lossy(), &stem(&self.path)) {
                 Ok(paths) => self.status = format!("악보 {}장과 전체 파일을 저장했습니다", paths.len() - 1),
@@ -2983,25 +3032,80 @@ impl App {
         changed
     }
 
-    fn top_row(&mut self, ui: &mut Ui) {
-        ui.horizontal(|ui| {
-            if self.accent(ui, "파일 열기…").on_hover_text("MIDI, MusicXML, 악보 PDF·그림, MML 텍스트, 음원(mp3·m4a·wav 등). 창에 끌어다 놓아도 됩니다").clicked() {
-                self.open_file();
-            }
-            if ui.button("음원·유튜브 채보…").on_hover_text("유튜브 링크나 음원 파일(mp3·m4a·wav 등)을 악보·MML로. 창에서 채보 방식(고품질 서버 포함)을 고릅니다").clicked() {
-                self.audio_file.clear();
-                self.yt_open = true;
-            }
-            ui.checkbox(&mut self.other.re_ocr, "PDF 다시 인식").on_hover_text("악보 PDF·그림을 열 때 예전 인식 결과를 쓰지 않고 처음부터 다시 인식합니다 (음원·MIDI에는 영향 없음)");            ui.menu_button("MML 넣기 ▼", |ui| {
-                if ui.button("클립보드에서 MML 읽기").clicked() {
-                    self.paste_mobile();
-                    ui.close_menu();
-                }
-                if ui.button("MML 직접 입력…").clicked() {
-                    self.direct_open = true;
-                    ui.close_menu();
+    /// 곡을 열기 전 가운데 칸: 큰 열기 단추와 끌어 놓기 안내
+    fn empty_state(&mut self, ui: &mut Ui) {
+        let p = self.pal;
+        let size = ui.available_size();
+        egui::Frame::none().fill(p.panel).stroke(egui::Stroke::new(1.5f32, p.wine_soft)).rounding(6.0).inner_margin(16.0).show(ui, |ui| {
+            ui.set_min_size(egui::vec2(size.x - 34.0, size.y - 36.0));
+            ui.vertical_centered(|ui| {
+                ui.add_space(((size.y - 260.0) / 2.0).max(10.0));
+                ui.label(RichText::new("악보로 바꿀 곡을 여세요").font(theme::bold(18.0)));
+                ui.add_space(14.0);
+                // 단추 세 개를 가운데에: 폭을 재서 왼쪽 여백을 준다
+                let w = 400.0f32.min(ui.available_width());
+                ui.allocate_ui_with_layout(egui::vec2(w, 40.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                    self.open_buttons(ui, true);
+                });
+                ui.add_space(14.0);
+                ui.label(RichText::new("MIDI · 악보 PDF·그림 · MML · 음원(mp3·m4a·wav) 파일을\n이 칸에 끌어다 놓아도 돼요").color(p.muted));
+                ui.add_space(18.0);
+                ui.label(RichText::new("열면: 랭크·악기 고르기 → 듣기 → 복사해서 게임에 붙여 넣기").size(12.5).color(p.muted));
+                if !self.status.is_empty() {
+                    ui.add_space(18.0);
+                    ui.add(egui::Label::new(RichText::new(self.status.clone()).color(p.ink)).wrap());
                 }
             });
+        });
+    }
+
+    /// 열기 단추 세 개 (위 줄과 곡을 열기 전 가운데 칸에서 같이 쓴다)
+    fn open_buttons(&mut self, ui: &mut Ui, big: bool) {
+        let sized = |t: &str| if big { RichText::new(t).size(15.0) } else { RichText::new(t) };
+        let open = if big {
+            ui.add(egui::Button::new(RichText::new("파일 열기…").size(15.0).color(Color32::WHITE).strong()).fill(self.pal.wine).min_size(egui::vec2(0.0, 34.0)))
+        } else {
+            self.accent(ui, "파일 열기…")
+        };
+        if open.on_hover_text("MIDI, MusicXML, 악보 PDF·그림, MML 텍스트, 음원(mp3·m4a·wav 등). 창에 끌어다 놓아도 됩니다").clicked() {
+            self.open_file();
+        }
+        let h = if big { 34.0 } else { 0.0 };
+        if ui
+            .add(egui::Button::new(sized("음원·유튜브 채보…")).min_size(egui::vec2(0.0, h)))
+            .on_hover_text("유튜브 링크나 음원 파일(mp3·m4a·wav 등)을 악보·MML로. 창에서 채보 방식(고품질 서버 포함)을 고릅니다")
+            .clicked()
+        {
+            self.audio_file.clear();
+            self.yt_err.clear();
+            self.yt_open = true;
+        }
+        let before = (self.saved.keep_original, self.saved.split_players);
+        ui.menu_button(sized("MML 붙여넣기 ▼"), |ui| {
+            if ui.button("클립보드에서 MML 읽기").on_hover_text("게임·모바일에서 복사한 MML을 읽어 PC판 악보로 바꿉니다").clicked() {
+                self.paste_mobile();
+                ui.close_menu();
+            }
+            if ui.button("MML 직접 입력…").clicked() {
+                self.direct_open = true;
+                ui.close_menu();
+            }
+            ui.separator();
+            ui.checkbox(&mut self.saved.keep_original, "붙여넣은 MML은 원본 그대로 나누기")
+                .on_hover_text("붙여넣은 3파트 MML을 편곡하지 않고 랭크 한도에 맞춰 나누기만 합니다 (조옮김만 적용)");
+            ui.checkbox(&mut self.saved.split_players, "모바일 6파트 MML을 두 사람 악보로").on_hover_text("1~3파트와 4~6파트를 두 사람 PC 악보로");
+        });
+        if before != (self.saved.keep_original, self.saved.split_players) {
+            self.save_settings();
+        }
+    }
+
+    fn top_row(&mut self, ui: &mut Ui) {
+        let has_song = self.song.is_some();
+        ui.horizontal(|ui| {
+            if has_song {
+                self.open_buttons(ui, false);
+            }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.menu_button("설정 ▼", |ui| {
                     ui.horizontal(|ui| {
@@ -3013,10 +3117,8 @@ impl App {
                         }
                     });
                     ui.separator();
-                    if ui.button("업데이트 확인").clicked() {
-                        self.start_update_check(true);
-                        ui.close_menu();
-                    }
+                    ui.checkbox(&mut self.other.re_ocr, "PDF 다시 인식")
+                        .on_hover_text("악보 PDF·그림을 열 때 예전 인식 결과를 쓰지 않고 처음부터 다시 인식합니다 (음원·MIDI에는 영향 없음)");
                     if ui.checkbox(&mut self.update_on_start, "시작할 때 업데이트 확인 (하루 한 번)").changed() {
                         updater::set_auto_check(self.update_on_start);
                     }
@@ -3038,12 +3140,29 @@ impl App {
         });
     }
 
+    /// 파일 이름과 트랙 배정 요약 한 줄. '트랙 배정'을 누르면 트랙마다 역할을 고르는 칸이 펼쳐진다
     fn tracks_box(&mut self, ui: &mut Ui, height: f32) {
         let p = self.pal;
-        group(ui, &p, "트랙 배정", |ui| {
+        let n = self.song.as_ref().map(|s| s.tracks.len()).unwrap_or(0);
+        let manual = self.roles.iter().filter(|r| r.as_str() != ROLE_LABELS[0].0).count();
+        egui::Frame::none().fill(p.panel).stroke(egui::Stroke::new(1.0f32, p.line)).rounding(4.0).inner_margin(egui::Margin::symmetric(8.0, 4.0)).show(ui, |ui| {
+            ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
-                ui.add(egui::Label::new(RichText::new(format!("파일: {}", self.file_label)).color(p.muted)).truncate());
+                let label = if self.tracks_open { "트랙 배정 ▲" } else { "트랙 배정 ▼" };
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.small_button(label).on_hover_text("트랙마다 멜로디·화음1·화음2·제외를 직접 고릅니다").clicked() {
+                        self.tracks_open = !self.tracks_open;
+                    }
+                    let how = if manual > 0 { format!("트랙 {}개 · 직접 배정 {}개", n, manual) } else { format!("트랙 {}개 · 자동 배정", n) };
+                    ui.label(RichText::new(how).size(12.0).color(p.muted));
+                    ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                        ui.add(egui::Label::new(RichText::new(&self.file_label)).truncate()).on_hover_text(self.file_label.clone());
+                    });
+                });
             });
+            if !self.tracks_open {
+                return;
+            }
             ui.label(RichText::new("자동: 위 성부부터 멜로디 → 화음1 → 화음2").size(12.0).color(p.muted));
             egui::ScrollArea::vertical().id_salt("tracks").max_height(height).auto_shrink([false, true]).show(ui, |ui| {
                 if let Some(song) = &self.song {
@@ -3112,17 +3231,23 @@ impl App {
 
                     ui.label("음 높이");
                     ui.horizontal(|ui| {
+                        if ui.small_button("−").on_hover_text("반음 내리기").clicked() {
+                            self.nudge_pitch(Some(-1));
+                        }
                         ui.add(egui::DragValue::new(&mut self.other.transpose).range(-48..=48).suffix(" 반음"));
+                        if ui.small_button("+").on_hover_text("반음 올리기").clicked() {
+                            self.nudge_pitch(Some(1));
+                        }
                         if ui.small_button("원래대로").clicked() {
                             self.nudge_pitch(None);
                         }
                     });
                     ui.end_row();
 
-                    ui.label("");
+                    ui.label("옥타브");
                     ui.horizontal(|ui| {
-                        for (text, delta) in [("옥타브 ▼", -12), ("옥타브 ▲", 12), ("반음 ▼", -1), ("반음 ▲", 1)] {
-                            if ui.small_button(text).clicked() {
+                        for (text, delta) in [("▼ 낮게", -12), ("▲ 높게", 12)] {
+                            if ui.small_button(text).on_hover_text("곡 전체를 한 옥타브").clicked() {
                                 self.nudge_pitch(Some(delta));
                             }
                         }
@@ -3140,7 +3265,7 @@ impl App {
                 ui.checkbox(&mut self.saved.ensemble, "합주로 나누기")
                     .on_hover_text("곡을 여러 사람이 함께 치도록 나눕니다. 합주자마다 멜로디·화음1·화음2 악보가 따로 생깁니다");
                 if !self.saved.ensemble {
-                    ui.label(RichText::new("켜면 합주자 수, 합주자 악기, 자동 베이스·드럼을 고를 수 있어요").size(12.0).color(p.muted));
+                    ui.label(RichText::new("켜면 합주자 수와 자동 베이스·드럼을 고를 수 있어요").size(12.0).color(p.muted));
                     return;
                 }
                 egui::Grid::new("g_ens").num_columns(2).spacing([10.0, 6.0]).show(ui, |ui| {
@@ -3158,61 +3283,19 @@ impl App {
                     "자동: 음을 빼지 않고 한 사람이 한 장에 들어가는 가장 적은 인원"
                 };
                 ui.add(egui::Label::new(RichText::new(hint).size(12.0).color(p.muted)).wrap());
-
-                // 합주자 악기
-                let shown = self
-                    .result
-                    .as_ref()
-                    .map(|r| r.players().into_iter().filter(|&pl| !r.scores.iter().any(|s| s.player == pl && (s.instrument == crate::convert::DRUM_KIT))).count())
-                    .filter(|&n| n > 0)
-                    .unwrap_or_else(|| self.saved.players.parse().unwrap_or(2))
-                    .clamp(1, 8);
-                if self.saved.player_insts.len() < shown {
-                    self.saved.player_insts.resize(shown, String::new());
-                }
-                let mut names: Vec<&str> = vec![PLAYER_INST_DEFAULT];
-                names.extend(INSTRUMENTS.iter().map(|x| x.0));
-                ui.label(RichText::new("합주자 악기").strong());
-                let per_row = (((ui.available_width()) / 150.0).floor() as usize).clamp(1, 4);
-                egui::Grid::new("g_pinst").num_columns(per_row * 2).spacing([6.0, 4.0]).show(ui, |ui| {
-                    for k in 0..shown {
-                        ui.label(format!("{}", k + 1));
-                        let mut v = if self.saved.player_insts[k].is_empty() { PLAYER_INST_DEFAULT.to_string() } else { self.saved.player_insts[k].clone() };
-                        if Self::combo(ui, &format!("pinst{}", k), &mut v, &names, 110.0) {
-                            self.saved.player_insts[k] = if v == PLAYER_INST_DEFAULT { String::new() } else { v };
-                        }
-                        if (k + 1) % per_row == 0 {
-                            ui.end_row();
-                        }
-                    }
-                });
-
-                ui.add_space(4.0);
-                ui.label(RichText::new("베이스·드럼").strong());
                 ui.checkbox(&mut self.saved.auto_bass, "베이스 자동으로 만들기").on_hover_text("곡 화음의 가장 낮은 음을 따라 베이스 합주자를 만듭니다");
-                ui.checkbox(&mut self.saved.drums, "드럼 트랙은 드럼 합주자로").on_hover_text("MIDI 드럼 트랙을 마비노기 드럼 세트 합주자로 옮깁니다");
                 ui.checkbox(&mut self.saved.auto_drums, "드럼이 없으면 자동으로 만들기")
                     .on_hover_text("드럼 트랙이 없는 곡에 박자에 맞춘 드럼(킥·스네어·하이햇, 크래시와 필인)을 만듭니다");
-                if self.saved.auto_drums || self.saved.auto_bass {
-                    ui.horizontal(|ui| {
-                        ui.label("자동 반주 모양");
-                        Self::combo(ui, "drum_style", &mut self.saved.drum_style, &crate::convert::DRUM_STYLES, 90.0);
-                    });
-                }
-                ui.checkbox(&mut self.saved.drum_compact, "드럼 글자 아끼기")
-                    .on_hover_text("고스트 스네어와 8분음표보다 잘게 친 하이햇을 빼고 볼륨을 한 가지로 적습니다");
-                ui.horizontal(|ui| {
-                    ui.checkbox(&mut self.saved.drum_merge, "드럼 장 합치기")
-                        .on_hover_text("드럼 합주자는 한도 안에서 여러 장을 한 장으로 합칩니다. 다른 합주자가 장을 바꾸는 자리에는 쉼을 넣습니다");
-                    if self.saved.drum_merge {
-                        ui.add(egui::DragValue::new(&mut self.saved.drum_merge_rest).range(0.0..=16.0).speed(0.25).fixed_decimals(2).prefix("쉼 ").suffix("박"))
-                            .on_hover_text("다른 합주자가 다음 장을 시작하는 데 걸리는 시간만큼 드럼이 쉽니다. 게임에서 해 보고 맞추세요");
-                    }
-                });
+                ui.label(RichText::new("합주자마다 악기는 가운데 '합주자' 줄에서 고릅니다. 드럼 세부 설정은 '고급 설정'에 있어요").size(12.0).color(p.muted));
             });
 
-            // ── 세부 변환
-            egui::CollapsingHeader::new(head("세부 변환")).id_salt("sec_detail").default_open(false).open(open_all.then_some(true)).show(ui, |ui| {
+            // ── 고급 설정 (예전 '세부 변환'·'연주 맞춤'·드럼 세부를 한곳에)
+            let sub = |ui: &mut Ui, t: &str| {
+                ui.add_space(4.0);
+                ui.label(RichText::new(t).font(theme::bold(12.5)).color(p.wine));
+            };
+            egui::CollapsingHeader::new(head("고급 설정")).id_salt("sec_adv").default_open(false).open(open_all.then_some(true)).show(ui, |ui| {
+                sub(ui, "변환");
                 egui::Grid::new("g_detail").num_columns(2).spacing([10.0, 6.0]).show(ui, |ui| {
                     ui.label("양자화 격자");
                     ui.add_enabled_ui(self.other.quality != QUALITY_AUTO, |ui| {
@@ -3229,9 +3312,11 @@ impl App {
                     ui.label("볼륨");
                     Self::combo(ui, "volume", &mut self.other.volume, &VOLUME_LABELS.map(|x| x.0), 110.0);
                     ui.end_row();
-                    ui.label("고정 볼륨값");
-                    ui.add(egui::DragValue::new(&mut self.other.fixed_vol).range(1..=15));
-                    ui.end_row();
+                    if self.other.volume == VOLUME_LABELS[1].0 {
+                        ui.label("고정 볼륨값");
+                        ui.add(egui::DragValue::new(&mut self.other.fixed_vol).range(1..=15));
+                        ui.end_row();
+                    }
                     ui.label("볼륨 변화 최소");
                     ui.add_enabled_ui(self.other.quality != QUALITY_AUTO, |ui| {
                         if ui.add(egui::DragValue::new(&mut self.other.vol_step).range(1..=15)).changed() {
@@ -3256,17 +3341,15 @@ impl App {
                 });
                 ui.checkbox(&mut self.other.tempo_all, "템포를 모든 파트에 기록").on_hover_text("음 중간을 쪼개서라도 모든 파트에 템포를 적습니다");
                 ui.checkbox(&mut self.other.no_song, "노래 파트 제외 한도").on_hover_text("노래 파트를 쓰지 않을 때의 글자 수 한도를 씁니다");
-            });
 
-            // ── 연주 맞춤
-            egui::CollapsingHeader::new(head("연주 맞춤")).id_salt("sec_play").default_open(false).open(open_all.then_some(true)).show(ui, |ui| {
+                sub(ui, "연주");
                 ui.checkbox(&mut self.saved.low_limit, "o2e 아래 음 올리기").on_hover_text("류트 계열에서 안 나는 낮은 음을 옥타브 올립니다");
                 ui.checkbox(&mut self.saved.align, "MIDI 시작을 마디선에 맞추기");
                 ui.horizontal(|ui| {
                     ui.label("짧은 빈틈 메우기");
                     Self::combo(ui, "gaps", &mut self.saved.gap_mode, &GAP_LABELS.map(|x| x.0), 80.0);
                 });
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     ui.label("파트 음량").on_hover_text("-7~7");
                     for k in 0..3 {
                         ui.add(egui::DragValue::new(&mut self.saved.part_vol[k]).range(-7..=7).prefix(format!("{} ", PART_NAMES[k])));
@@ -3275,12 +3358,29 @@ impl App {
                 ui.checkbox(&mut self.saved.compact, "글자 수 줄이기 (n번호, c-·b+)")
                     .on_hover_text("멀리 떨어진 한 음은 n번호로, 옥타브 경계 음은 c-·b+ 로 적어 글자를 줄입니다");
                 ui.checkbox(&mut self.saved.ensemble_fix, "64비트 합주 밀림 보정");
-                ui.checkbox(&mut self.saved.v0_tempo, "템포 앞 쉼표를 v0 음표로").on_hover_text("64비트 이전 클라이언트용");
                 ui.checkbox(&mut self.saved.jabchiel, "자브키엘 악보집용")
                     .on_hover_text("여러 장일 때 장마다 세 파트 길이를 맞추고 템포를 모든 파트에 적습니다");
-                ui.checkbox(&mut self.saved.keep_original, "붙여넣은 MML은 원본 그대로 나누기")
-                    .on_hover_text("붙여넣은 3파트 MML을 편곡하지 않고 랭크 한도에 맞춰 나누기만 합니다 (조옮김만 적용)");
-                ui.checkbox(&mut self.saved.split_players, "모바일 6파트 MML을 두 사람 악보로").on_hover_text("1~3파트와 4~6파트를 두 사람 PC 악보로");
+                // 64비트 이전 클라이언트용: 지금 게임엔 필요 없어 숨김. 예전에 켜 둔 사람만 끌 수 있게 보여 준다
+                if self.saved.v0_tempo {
+                    ui.checkbox(&mut self.saved.v0_tempo, "템포 앞 쉼표를 v0 음표로 (64비트 이전 클라이언트용)");
+                }
+
+                sub(ui, "드럼 (합주)");
+                ui.checkbox(&mut self.saved.drums, "드럼 트랙은 드럼 합주자로").on_hover_text("MIDI 드럼 트랙을 마비노기 드럼 세트 합주자로 옮깁니다");
+                ui.horizontal(|ui| {
+                    ui.label("자동 반주 모양").on_hover_text("베이스·드럼을 자동으로 만들 때의 모양");
+                    Self::combo(ui, "drum_style", &mut self.saved.drum_style, &crate::convert::DRUM_STYLES, 90.0);
+                });
+                ui.checkbox(&mut self.saved.drum_compact, "드럼 글자 아끼기")
+                    .on_hover_text("고스트 스네어와 8분음표보다 잘게 친 하이햇을 빼고 볼륨을 한 가지로 적습니다");
+                ui.horizontal(|ui| {
+                    ui.checkbox(&mut self.saved.drum_merge, "드럼 장 합치기")
+                        .on_hover_text("드럼 합주자는 한도 안에서 여러 장을 한 장으로 합칩니다. 다른 합주자가 장을 바꾸는 자리에는 쉼을 넣습니다");
+                    if self.saved.drum_merge {
+                        ui.add(egui::DragValue::new(&mut self.saved.drum_merge_rest).range(0.0..=16.0).speed(0.25).fixed_decimals(2).prefix("쉼 ").suffix("박"))
+                            .on_hover_text("다른 합주자가 다음 장을 시작하는 데 걸리는 시간만큼 드럼이 쉽니다. 게임에서 해 보고 맞추세요");
+                    }
+                });
             });
         });
         if self.saved != before {
@@ -3289,44 +3389,11 @@ impl App {
     }
 
     fn action_bar(&mut self, ui: &mut Ui, ctx: &egui::Context) {
-        // 좁으면 줄을 바꿔 가운데 칸보다 넓어지지 않게 (넓어지면 아래 줄들이 잘림)
-        let narrow = ui.available_width() < 800.0;
-        ui.horizontal_wrapped(|ui| {
-            if self.accent(ui, "변환").clicked() {
+        // 다시 만들기·저장·알림 한 줄 (듣기는 악보 보기 아래 재생 줄에 모았다)
+        ui.horizontal(|ui| {
+            if ui.button("다시 만들기").on_hover_text("지금 설정으로 악보를 처음부터 다시 만듭니다 (악보에서 직접 고친 것은 사라짐). 설정을 바꾸면 저절로 다시 만들어집니다").clicked() {
                 self.convert(false);
             }
-            let label = self.play_label();
-            if self.accent(ui, &format!("{:^12}", label)).clicked() {
-                self.toggle_play();
-            }
-            ui.checkbox(&mut self.other.play_all, "전체").on_hover_text("여러 장일 때 장을 이어서 듣기");
-            ui.label("듣기");
-            let names = self.listen_names();
-            if self.listen >= names.len() {
-                self.listen = LISTEN_PLAYER;
-            }
-            let before = self.listen;
-            egui::ComboBox::from_id_salt("listen").width(100.0).selected_text(names[self.listen].clone()).show_ui(ui, |ui| {
-                for (i, n) in names.iter().enumerate() {
-                    ui.selectable_value(&mut self.listen, i, n.clone());
-                }
-            });
-            if self.listen != before && self.player.is_playing() {
-                self.player.stop();
-                self.toggle_play();
-            }
-            if narrow {
-                ui.end_row();
-            }
-            ui.label("소리");
-            if Self::combo(ui, "sound", &mut self.saved.preview_sound, &PREVIEW_SOUNDS, 110.0) {
-                self.save_settings();
-                if self.player.is_playing() {
-                    self.player.stop();
-                    self.toggle_play();
-                }
-            }
-            ui.separator();
             ui.menu_button("저장 ▼", |ui| {
                 if ui.button("결과 텍스트 저장…").clicked() {
                     self.save_text();
@@ -3349,11 +3416,10 @@ impl App {
             });
             ui.add_space(6.0);
             ui.add(egui::Label::new(RichText::new(self.status.clone()).color(self.pal.muted)).truncate()).on_hover_text(self.status.clone());
-        });
-        ui.horizontal(|ui| {
+        });        ui.horizontal(|ui| {
             ui.label("AI 명령");
             let w = ui.available_width() - 150.0;
-            let r = ui.add(egui::TextEdit::singleline(&mut self.ai_entry).desired_width(w.max(100.0)));
+            let r = ui.add(egui::TextEdit::singleline(&mut self.ai_entry).desired_width(w.max(100.0)).hint_text(AI_HINT));
             if r.lost_focus() && ctx.input(|i| i.key_pressed(egui::Key::Enter)) {
                 self.ai_run();
             }
@@ -3382,14 +3448,17 @@ impl App {
                 }
             });
         });
-        let r = ui.add(egui::Label::new(RichText::new(&self.ai_label).color(self.pal.muted)).wrap().sense(egui::Sense::click()));
-        r.context_menu(|ui| {
-            if ui.button("복사").clicked() {
-                let t = self.ai_label.clone();
-                self.copy(ctx, &t);
-                ui.close_menu();
-            }
-        });
+        // AI 답·안내 (비어 있으면 줄을 차지하지 않는다)
+        if !self.ai_label.is_empty() {
+            let r = ui.add(egui::Label::new(RichText::new(&self.ai_label).color(self.pal.muted)).wrap().sense(egui::Sense::click()));
+            r.context_menu(|ui| {
+                if ui.button("복사").clicked() {
+                    let t = self.ai_label.clone();
+                    self.copy(ctx, &t);
+                    ui.close_menu();
+                }
+            });
+        }
     }
 
     fn results(&mut self, ui: &mut Ui, ctx: &egui::Context, warn_lines: f32) {
@@ -3424,8 +3493,10 @@ impl App {
                             self.tab = mine.get(k - 1).or(mine.first()).copied().unwrap_or(0);
                         }
                     }
-                    ui.add_space(6.0);
-                    // 이 합주자의 연주 악기 (왼쪽 '합주자 악기'와 같은 설정)
+                });
+                // 악기·빼기는 따로 한 줄 (합주자 단추 줄 끝에 두면 콤보가 칸 밖으로 넘쳐 가운데 칸 전체가 넓어지며 잘렸음)
+                ui.horizontal_wrapped(|ui| {
+                    // 이 합주자의 연주 악기
                     let is_drum = res.scores.iter().any(|s| s.player == who && s.instrument == crate::convert::DRUM_KIT);
                     // 합주자를 뺐으면 번호가 당겨지므로 설정은 원래 번호로
                     let orig = res.scores.iter().find(|s| s.player == who).map(|s| if s.orig_player > 0 { s.orig_player } else { who }).unwrap_or(who);
@@ -3437,7 +3508,7 @@ impl App {
                         let mut names: Vec<&str> = vec![PLAYER_INST_DEFAULT];
                         names.extend(INSTRUMENTS.iter().map(|x| x.0));
                         let mut v = if self.saved.player_insts[k].is_empty() { PLAYER_INST_DEFAULT.to_string() } else { self.saved.player_insts[k].clone() };
-                        ui.label("악기").on_hover_text("이 합주자가 칠 악기 (바꾸면 다시 변환합니다)");
+                        ui.label(format!("합주자 {} 악기", who)).on_hover_text("이 합주자가 칠 악기 (바꾸면 다시 만듭니다)");
                         if Self::combo(ui, &format!("mid_pinst{}", k), &mut v, &names, 110.0) {
                             self.saved.player_insts[k] = if v == PLAYER_INST_DEFAULT { String::new() } else { v };
                         }
@@ -3491,18 +3562,23 @@ impl App {
             if narrow {
                 ui.horizontal_wrapped(|ui| {
                     for k in 0..3 {
-                        length_meter(ui, &p, PART_NAMES[k], lens.get(k).copied().unwrap_or(0), res.limits[k]);
+                        let (len, lim) = (lens.get(k).copied().unwrap_or(0), res.limits[k]);
+                        // 이름·숫자·막대가 한 줄에 다 들어가지 않으면 통째로 다음 줄로
+                        if k > 0 && ui.available_size_before_wrap().x < length_meter_width(ui, PART_NAMES[k], len, lim) {
+                            ui.end_row();
+                        }
+                        length_meter(ui, &p, PART_NAMES[k], len, lim);
                     }
                 });
             }
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 // 고친 글(직접 또는 AI)의 글자 수
                 if !narrow {
                     for k in 0..3 {
                         length_meter(ui, &p, PART_NAMES[k], lens.get(k).copied().unwrap_or(0), res.limits[k]);
                     }
                 }
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center).with_main_wrap(true), |ui| {
                     if self.accent(ui, "클립보드에 복사").on_hover_text("세 파트를 MML@멜로디,화음1,화음2; 로 한꺼번에").clicked() {
                         let t = self.score_texts[i].trim().to_string();
                         self.copy(ctx, &t);
@@ -3969,6 +4045,7 @@ impl App {
                 let r = ui.add(egui::TextEdit::singleline(&mut self.yt_url).desired_width(330.0).hint_text("https://www.youtube.com/watch?v=..."));
                 if r.changed() && !self.yt_url.trim().is_empty() {
                     self.audio_file.clear();
+                    self.yt_err.clear();
                 }
                 if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
                     go = true;
@@ -3991,16 +4068,17 @@ impl App {
             ui.add_space(6.0);
             ui.label(RichText::new("2. 채보 방식").font(theme::bold(13.0)).color(p.wine));
             use crate::audio::AudioMode as M;
-            let rows: [(M, &str); 5] = [
-                (M::Server, "서버가 멜로디·코드 악보를 깔끔하게 만들어요. 노래 곡에 추천 · 하루 10곡 · 차례를 기다릴 수 있어요"),
-                (M::Song, "내 PC에서: 보컬은 멜로디, 반주는 코드로 정리한 화음, 베이스 (한 사람 3파트)"),
-                (M::SongInst, "내 PC에서: 보컬·기타·피아노·베이스·드럼을 악기별 합주로 (확실히 들리는 악기만)"),
-                (M::Piano, "내 PC에서: 피아노 연주 곡 — 피아노 전용 모델이라 가장 정확해요"),
-                (M::General, "내 PC에서: 어떤 악기든 빠르게, 덜 정확"),
+            // 곡 종류부터 고르게 (이름 · 어디서 · 설명)
+            let rows: [(M, &str, &str); 5] = [
+                (M::Server, "노래 곡 · 고품질 (서버, 추천)", "멜로디·코드 악보를 깔끔하게 만들어요 · 하루 10곡 · 차례를 기다릴 수 있어요"),
+                (M::Song, "노래 곡 · 한 사람 악보 (내 PC)", "보컬은 멜로디, 반주는 화음, 베이스 (한 사람 3파트)"),
+                (M::SongInst, "밴드 곡 · 악기별 합주 (내 PC)", "보컬·기타·피아노·베이스·드럼을 악기별 합주로 (확실히 들리는 악기만)"),
+                (M::Piano, "피아노 곡 (내 PC)", "피아노 전용 모델이라 가장 정확해요"),
+                (M::General, "그 밖의 곡 · 빠르게 (내 PC)", "어떤 악기든 빠르게, 덜 정확"),
             ];
-            for (m, desc) in rows {
+            for (m, name, desc) in rows {
                 ui.horizontal(|ui| {
-                    ui.radio_value(&mut mode, m, RichText::new(m.label()).strong());
+                    ui.radio_value(&mut mode, m, RichText::new(name).strong());
                     ui.label(RichText::new(desc).size(12.0).color(p.muted));
                 });
             }
@@ -4009,6 +4087,9 @@ impl App {
             }
             ui.add_space(4.0);
             ui.label(RichText::new("본인이 쓸 수 있는 영상·음원만 넣어 주세요. 처음 한 번은 필요한 파일을 내려받아요.").size(11.5).color(p.muted));
+            if !self.yt_err.is_empty() {
+                ui.label(RichText::new(&self.yt_err).color(theme::OVER));
+            }
             ui.horizontal(|ui| {
                 if self.accent(ui, "채보 시작").clicked() {
                     go = true;
@@ -4023,6 +4104,7 @@ impl App {
             {
                 self.audio_file = f.to_string_lossy().into_owned();
                 self.yt_url.clear();
+                self.yt_err.clear();
             }
         }
         if mode != self.audio_mode {
@@ -4046,8 +4128,10 @@ impl App {
                 open = false;
                 let f = self.audio_file.clone();
                 self.load(&f);
+            } else if url.is_empty() {
+                self.yt_err = "유튜브 링크를 붙여 넣거나 음원 파일을 골라 주세요".into();
             } else {
-                self.status = "유튜브 링크(https://...)를 넣거나 음원 파일을 골라 주세요".into();
+                self.yt_err = "유튜브 링크가 아니에요. https://www.youtube.com/... 또는 https://youtu.be/... 링크를 넣어 주세요".into();
             }
         }
         self.yt_open = open;
@@ -4397,6 +4481,7 @@ impl App {
             7 if board_shot => shot = Some("피드백_4_등록_뒤_목록.png"),
             8 if board_shot => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
             4 if edit_shot => {
+                self.edit_tools = true;
                 // 시험용: 멜로디 세 번째 음을 고른다
                 let part = self.part_text(0, 0);
                 if let Ok(p) = mml_edit::analyze(&part) {
@@ -4603,22 +4688,29 @@ fn remember_convert_speed(notes: usize, seconds: f64) {
     config::save(&cfg);
 }
 
-fn group(ui: &mut Ui, p: &Palette, title: &str, add: impl FnOnce(&mut Ui)) {
-    egui::Frame::none()
-        .stroke(egui::Stroke::new(1.0f32, p.line))
-        .inner_margin(egui::Margin { left: 8.0, right: 8.0, top: 4.0, bottom: 6.0 })
-        .rounding(3.0f32)
-        .show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.label(RichText::new(title).font(theme::bold(13.0)).color(p.wine));
-            add(ui);
-        });
+/// horizontal_wrapped 안에서 남은 폭이 w 보다 작으면 줄을 바꾼다 (콤보처럼 저절로 줄바꿈되지 않는 것 앞에)
+fn wrap_if_short(ui: &mut Ui, w: f32) {
+    if ui.available_size_before_wrap().x < w {
+        ui.end_row();
+    }
+}
+
+fn length_meter_text(name: &str, length: i64, limit: i64) -> String {
+    if limit < UNLIMITED { format!("{} {} / {}", name, length, limit) } else { format!("{} {}", name, length) }
+}
+
+/// 글자 수 묶음(이름·숫자·막대) 하나의 폭
+fn length_meter_width(ui: &Ui, name: &str, length: i64, limit: i64) -> f32 {
+    let font = egui::TextStyle::Body.resolve(ui.style());
+    let text = ui.fonts(|f| f.layout_no_wrap(length_meter_text(name, length, limit), font, Color32::WHITE).size().x);
+    let sp = ui.spacing().item_spacing.x;
+    text + if limit < UNLIMITED { sp + 60.0 + sp + 8.0 } else { sp }
 }
 
 /// 파트별 글자 수와 작은 막대. 한도 안 초록, 90% 넘으면 주황, 넘으면 빨강.
 fn length_meter(ui: &mut Ui, p: &Palette, name: &str, length: i64, limit: i64) {
     let has = limit < UNLIMITED;
-    ui.label(if has { format!("{} {} / {}", name, length, limit) } else { format!("{} {}", name, length) });
+    ui.label(length_meter_text(name, length, limit));
     if !has {
         return;
     }
@@ -4701,9 +4793,9 @@ impl eframe::App for App {
         self.compact = Some(compact);
         // 왼쪽: 설정 (접을 수 있음), 가운데: 파일·트랙·재생·결과
         if !self.folded {
-            egui::SidePanel::left("options")
+            egui::SidePanel::left("options_v2") // 칸이 줄어 기본 폭을 줄였다 (예전 저장 폭을 버리려고 이름을 바꿈)
                 .resizable(true)
-                .default_width(400.0)
+                .default_width(340.0)
                 .width_range(320.0..=600.0)
                 .frame(egui::Frame::none().fill(self.pal.panel).inner_margin(egui::Margin { left: 10.0, right: 8.0, top: 8.0, bottom: 8.0 }).stroke(egui::Stroke::new(1.0f32, self.pal.line)))
                 .show(ctx, |ui| self.options_panel(ui));
@@ -4711,6 +4803,11 @@ impl eframe::App for App {
         egui::CentralPanel::default().frame(egui::Frame::none().fill(self.pal.bg).inner_margin(egui::Margin::symmetric(10.0, 8.0))).show(ctx, |ui| {
             self.top_row(ui);
             ui.add_space(2.0);
+            if self.song.is_none() {
+                // 곡을 열기 전: 열기 단추와 끌어 놓기 안내만
+                self.empty_state(ui);
+                return;
+            }
             self.tracks_box(ui, if compact { 60.0 } else { 110.0 });
             ui.add_space(2.0);
             self.action_bar(ui, ctx);
