@@ -154,7 +154,7 @@ fn need_files(mode: AudioMode) -> Vec<&'static str> {
         AudioMode::General => v.push("basic_pitch.onnx"),
         AudioMode::Song => v.extend(["scnet.int8.onnx", "basic_pitch.onnx", "crepe_tiny.onnx"]),
         AudioMode::SongInst => v.extend(["htdemucs_6s_core.onnx", "basic_pitch.onnx", "crepe_tiny.onnx"]),
-        AudioMode::ServerBand => v.extend(["scnet.int8.onnx", "basic_pitch.onnx"]),
+        AudioMode::ServerBand => v.extend(["htdemucs_6s_core.onnx", "basic_pitch.onnx"]),
         AudioMode::Server => return vec![],
     }
     v
@@ -278,8 +278,8 @@ pub fn missing_files(mode: AudioMode) -> Vec<&'static str> {
     need.push(match mode {
         AudioMode::Piano => "piano.onnx",
         AudioMode::General => "basic_pitch.onnx",
-        AudioMode::Song | AudioMode::ServerBand => "scnet.int8.onnx",
-        AudioMode::SongInst => "htdemucs_6s_core.onnx",
+        AudioMode::Song => "scnet.int8.onnx",
+        AudioMode::SongInst | AudioMode::ServerBand => "htdemucs_6s_core.onnx",
         AudioMode::Server => unreachable!(),
     });
     if matches!(mode, AudioMode::Song | AudioMode::SongInst | AudioMode::ServerBand) {
@@ -1412,9 +1412,16 @@ fn song_parts(lr: [Vec<f32>; 2], sr: u32, keep_instruments: bool, prog: Option<&
     Ok((parts, drums, chroma))
 }
 
-/// 밴드 곡 고품질 합주의 내 PC 몫: SCNet 으로 소리를 나눠 베이스 음과 드럼 타격만 찾는다 (멜로디·코드는 서버).
-/// 돌려주는 것: (베이스 음, 드럼 타격 (초, 세기, GM 번호), 베이스 크기 비율, 드럼 크기 비율)
-pub type BandBacking = (Vec<ANote>, Vec<(f64, f64, u8)>, f64, f64);
+/// 밴드 곡 고품질 합주의 내 PC 몫: 6갈래로 소리를 나눠 베이스 음·드럼 타격을 찾고,
+/// 반주가 기타·피아노·그 밖(현악·신스) 중 무엇이 큰지 본다 (멜로디·코드는 서버).
+pub struct BandBacking {
+    pub bass: Vec<ANote>,
+    pub hits: Vec<(f64, f64, u8)>,
+    pub bass_share: f64,
+    pub drum_share: f64,
+    /// 반주 소리 비율: (기타, 피아노, 그 밖)
+    pub accomp: (f64, f64, f64),
+}
 
 pub fn band_backing(path: &str, prog: Option<&Arc<Progress>>, log: Log) -> Result<BandBacking, String> {
     let say = |m: &str| {
@@ -1423,26 +1430,40 @@ pub fn band_backing(path: &str, prog: Option<&Arc<Progress>>, log: Log) -> Resul
         }
     };
     let (lr, sr) = decode_file(path)?;
-    say("베이스·드럼 나누는 중 (내 PC)");
+    say("베이스·드럼·반주 악기 나누는 중 (내 PC)");
     let st: [Vec<f32>; 2] = [resample(&lr[0], sr, crate::audio_sep::SR), resample(&lr[1], sr, crate::audio_sep::SR)];
     drop(lr);
-    let mut sess = open_session("scnet.int8.onnx")?;
-    let stems = crate::audio_sep::separate_scnet(&mut sess, st, prog)?;
-    drop(sess);
-    if stems.len() < 2 {
+    // 6갈래(드럼·베이스·그 밖·보컬·기타·피아노)가 있으면 반주 악기까지, 없으면 SCNet 4갈래
+    let six = find_file("htdemucs_6s_core.onnx").is_some();
+    let stems = if six {
+        let mut sess = open_session("htdemucs_6s_core.onnx")?;
+        crate::audio_sep::separate(&mut sess, st, prog)?
+    } else {
+        let mut sess = open_session("scnet.int8.onnx")?;
+        crate::audio_sep::separate_scnet(&mut sess, st, prog)?
+    };
+    if stems.len() < 4 {
         return Err("소리를 나누지 못했습니다".into());
     }
     let energy: Vec<f64> = stems.iter().map(|s| s.iter().map(|v| (*v as f64) * (*v as f64)).sum::<f64>() / s.len().max(1) as f64).collect();
     let etotal: f64 = energy.iter().sum::<f64>().max(1e-12);
-    // stems: 0 드럼, 1 베이스, 2 나머지, 3 보컬 (audio_sep::SOURCES)
+    let share = |i: usize| energy.get(i).copied().unwrap_or(0.0) / etotal;
+    // stems: 0 드럼, 1 베이스, 2 그 밖, 3 보컬, (4 기타, 5 피아노)
     let bass_params = BpParams { min_note_ms: 100.0, max_hz: Some(400.0), ..BpParams::default() };
     let out = bp_infer_with(&resample(&stems[1], crate::audio_sep::SR, BP_SR), prog, false)?;
     let bass = skyline(bp_notes(&out, &bass_params), false);
     let hits = drum_hits(&resample(&stems[0], crate::audio_sep::SR, 22050), 22050);
-    say(&format!("내 PC: 베이스 음 {}개, 드럼 타격 {}개", bass.len(), hits.len()));
-    Ok((bass, hits, energy[1] / etotal, energy[0] / etotal))
+    let accomp = if six { (share(4), share(5), share(2)) } else { (0.0, 0.0, share(2)) };
+    say(&format!(
+        "내 PC: 베이스 음 {}개, 드럼 타격 {}개, 반주 크기 기타 {:.0}%·피아노 {:.0}%·그 밖 {:.0}%",
+        bass.len(),
+        hits.len(),
+        accomp.0 * 100.0,
+        accomp.1 * 100.0,
+        accomp.2 * 100.0
+    ));
+    Ok(BandBacking { bass, hits, bass_share: share(1), drum_share: share(0), accomp })
 }
-
 // ---------------------------------------------------------------- 보컬 멜로디 (CREPE)
 
 /// 보컬(나눈 소리, 16 kHz) → 한 줄 멜로디. CREPE tiny(MIT, torchcrepe 무게) + 비터비 + 음 나누기.

@@ -344,6 +344,29 @@ impl Grid {
         (self.to_sb(t).round() + self.lead) * self.q()
     }
 
+    /// 원음의 초 → 결과 MIDI 의 16분 칸 번호 (어긋남 phase 를 빼고 반올림)
+    pub fn slot(&self, t: f64, phase: f64) -> i64 {
+        (self.to_sb(t) - phase).round() as i64 + self.lead as i64
+    }
+
+    /// 칸들의 공통 어긋남 (-0.5~0.5 칸): 타격이 박보다 늘 조금 늦거나 이르면 그만큼 (원형 평균)
+    pub fn phase(&self, times: &[f64]) -> f64 {
+        if times.len() < 16 {
+            return 0.0;
+        }
+        let (mut s, mut c) = (0.0f64, 0.0f64);
+        for &t in times {
+            let a = self.to_sb(t) * std::f64::consts::TAU;
+            s += a.sin();
+            c += a.cos();
+        }
+        s.atan2(c) / std::f64::consts::TAU
+    }
+
+    pub fn bar_slots(&self) -> i64 {
+        self.beats_per_bar as i64 * SB_PER_Q as i64
+    }
+
     /// 한 마디 길이(초, 결과 MIDI 에서)
     pub fn bar(&self) -> f64 {
         self.beats_per_bar as f64 * SB_PER_Q * self.q()
@@ -487,10 +510,77 @@ fn submit_and_wait(path_or_url: &str, prog: Option<&Arc<Progress>>, log: Log) ->
     read_json(call_retry(|| ag.get(&format!("{}/api/v1/jobs/{}/result", base, id)).call(), prog, true))
 }
 
+/// 서버 코드(블록 화음)로 한 사람 악보의 반주를 만든다: 화음은 박마다 코드 음을 차례로 짚는 분산 화음,
+/// 베이스는 2박마다 근음·5음. 길게 누르기만 하던 코드보다 소리가 풍성하고 글자 수는 많이 늘지 않게.
+fn accompany(chords: &[ANote], grid: &Grid) -> (Part, Part) {
+    let q = grid.q();
+    let beat = 4.0 * q;
+    let mut notes = chords.to_vec();
+    notes.sort_by(|a, b| a.start.total_cmp(&b.start).then(a.pitch.cmp(&b.pitch)));
+    let mut harmony = Part { name: "Harmony".into(), program: 0, ..Default::default() };
+    let mut bass = Part { name: "Bass".into(), program: 33, ..Default::default() };
+    let mut i = 0;
+    while i < notes.len() {
+        let mut j = i;
+        while j < notes.len() && (notes[j].start - notes[i].start).abs() < q * 0.5 {
+            j += 1;
+        }
+        let span: Vec<ANote> = notes[i..j].to_vec();
+        i = j;
+        let start = span[0].start;
+        let end = span.iter().map(|n| n.end).fold(start, f64::max);
+        let root = span[0].pitch;
+        let vel = span[0].vel;
+        // 위 음들(4음 코드면 맨 아래 빼고)을 G3~C5 안으로
+        let mut upper: Vec<u8> = span.iter().skip(if span.len() >= 4 { 1 } else { 0 }).map(|n| n.pitch).collect();
+        for p in upper.iter_mut() {
+            while *p < 55 {
+                *p += 12;
+            }
+            while *p > 72 {
+                *p -= 12;
+            }
+        }
+        upper.sort();
+        upper.dedup();
+        if upper.is_empty() {
+            continue;
+        }
+        let mut b_root = root;
+        while b_root > 50 {
+            b_root -= 12;
+        }
+        while b_root < 36 {
+            b_root += 12;
+        }
+        let mut t = start;
+        while t < end - q * 0.5 {
+            let b = (t / beat).round() as i64;
+            let len = beat.min(end - t);
+            // 박마다 아래·가운데·위·가운데 음
+            let k = [0usize, 1, 2, 1][(b.rem_euclid(4)) as usize].min(upper.len() - 1);
+            harmony.notes.push(ANote { start: t, end: t + len, pitch: upper[k], vel });
+            if b.rem_euclid(2) == 0 {
+                let p = if b.rem_euclid(4) == 2 && b_root + 7 <= 55 { b_root + 7 } else { b_root };
+                bass.notes.push(ANote { start: t, end: (t + 2.0 * beat).min(end), pitch: p, vel });
+            }
+            t += len;
+        }
+    }
+    (harmony, bass)
+}
+
 /// 링크나 음원 파일을 서버에 보내 결과 MIDI(SMF) 를 받는다 (멜로디·코드, 한 사람 악보용)
 pub fn transcribe(path_or_url: &str, prog: Option<&Arc<Progress>>, log: Log) -> Result<Vec<u8>, String> {
     let res = submit_and_wait(path_or_url, prog, log)?;
-    let (parts, grid) = result_to_parts(&res)?;
+    let (mut parts, grid) = result_to_parts(&res)?;
+    // 블록 코드 대신 분산 화음 + 베이스 (위 성부부터 멜로디 → 화음1 → 화음2 로 배정됨)
+    if parts.len() >= 2 && !parts[1].notes.is_empty() {
+        let (h, b) = accompany(&parts[1].notes, &grid);
+        parts.truncate(1);
+        parts.push(h);
+        parts.push(b);
+    }
     let n: usize = parts.iter().map(|p| p.notes.len()).sum();
     if let Some(l) = log {
         l(&format!("고품질 채보 결과 받음 (음 {}개, 빠르기 {})", n, grid.bpm));
@@ -535,7 +625,7 @@ fn top_three(mut notes: Vec<ANote>, q: f64) -> Vec<ANote> {
 }
 
 /// 내 PC 에서 찾은 베이스·드럼을 서버 박 격자에 맞춘다. 같은 칸에 겹치는 음은 정리
-fn snap_backing(grid: &Grid, bass: &[ANote], hits: &[(f64, f64, u8)]) -> (Vec<ANote>, Vec<ANote>) {
+fn snap_backing(grid: &Grid, bass: &[ANote], hits: &[(f64, f64, u8)]) -> (Vec<ANote>, Vec<ANote>, f64) {
     let q = grid.q();
     let mut b: Vec<ANote> = bass
         .iter()
@@ -562,18 +652,100 @@ fn snap_backing(grid: &Grid, bass: &[ANote], hits: &[(f64, f64, u8)]) -> (Vec<AN
         }
         line.push(n);
     }
-    let mut d: Vec<ANote> = hits
-        .iter()
-        .map(|&(t, w, p)| {
-            let s = grid.snap(t);
-            ANote { start: s, end: s + q, pitch: p, vel: (40.0 + 87.0 * w).round().clamp(1.0, 127.0) as u8 }
-        })
-        .filter(|n| n.start >= 0.0)
-        .collect();
-    d.sort_by(|x, y| x.start.total_cmp(&y.start).then(x.pitch.cmp(&y.pitch)));
-    d.dedup_by(|a, b| (a.start - b.start).abs() < q * 0.5 && a.pitch == b.pitch);
-    (line, d)
+    let (d, steady) = drum_groove(grid, hits, false);
+    (line, d, steady)
 }
+
+/// 드럼 소리는 큰데 리듬이 어수선할 때: 소리 나는 마디마다 곡의 기본 리듬만 친다
+fn simple_drums(grid: &Grid, hits: &[(f64, f64, u8)]) -> Vec<ANote> {
+    drum_groove(grid, hits, true).0
+}
+
+/// 드럼: 박에 늘 늦게(또는 이르게) 붙는 만큼을 빼고 16분 칸에 맞춘 뒤, 마디마다 들쭉날쭉한 킥·스네어를
+/// 곡에서 가장 자주 나온 마디 리듬으로 정리한다 (필인처럼 많이 다른 마디는 그대로). 하이햇은 8분으로 고른다.
+/// 돌려주는 것: (드럼 음, 기본 리듬을 따르는 마디 비율 — 낮으면 드럼이 어수선하다는 뜻)
+fn drum_groove(grid: &Grid, hits: &[(f64, f64, u8)], simple: bool) -> (Vec<ANote>, f64) {
+    use std::collections::{BTreeMap, BTreeSet, HashMap};
+    let q = grid.q();
+    let times: Vec<f64> = hits.iter().map(|h| h.0).collect();
+    let phase = grid.phase(&times);
+    let bar = grid.bar_slots().max(1);
+    // (칸, 악기) → 세기 (같은 칸 같은 악기는 센 것)
+    let mut cell: BTreeMap<(i64, u8), f64> = BTreeMap::new();
+    for &(t, w, p) in hits {
+        let s = grid.slot(t, phase);
+        if s < 0 {
+            continue;
+        }
+        let e = cell.entry((s, p)).or_insert(0.0);
+        *e = e.max(w);
+    }
+    let vel = |w: f64| (40.0 + 87.0 * w).round().clamp(1.0, 127.0) as u8;
+    // 마디별 킥(36)·스네어(38) 자리
+    let mut bars: BTreeMap<i64, BTreeSet<(i64, u8)>> = BTreeMap::new();
+    let mut hat: BTreeMap<i64, usize> = BTreeMap::new();
+    for (&(s, p), _) in &cell {
+        if p == 42 {
+            *hat.entry(s.div_euclid(bar)).or_default() += 1;
+        } else {
+            bars.entry(s.div_euclid(bar)).or_default().insert((s.rem_euclid(bar), p));
+        }
+    }
+    let mut count: HashMap<Vec<(i64, u8)>, usize> = HashMap::new();
+    for pat in bars.values().filter(|p| p.len() >= 2) {
+        *count.entry(pat.iter().copied().collect()).or_default() += 1;
+    }
+    let common: Option<BTreeSet<(i64, u8)>> = count.into_iter().filter(|(_, n)| *n >= 3).max_by_key(|(p, n)| (*n, p.len())).map(|(p, _)| p.into_iter().collect());
+    let mut out = Vec::new();
+    let mut push = |s: i64, p: u8, v: u8| out.push(ANote { start: s as f64 * q, end: (s as f64 + 1.0) * q, pitch: p, vel: v });
+    let all_bars: BTreeSet<i64> = bars.keys().chain(hat.keys()).copied().collect();
+    let (mut steady, mut active) = (0usize, 0usize);
+    for b in all_bars {
+        let base = b * bar;
+        let pat = bars.get(&b).cloned().unwrap_or_default();
+        // 기본 리듬과 비슷하면(겹침 절반 이상) 기본 리듬으로, 아니면(필인 등) 찾은 그대로
+        let use_common = common.as_ref().filter(|c| {
+            if simple {
+                return pat.len() >= 2;
+            }
+            let inter = pat.intersection(c).count();
+            let uni = pat.union(c).count().max(1);
+            pat.len() >= 2 && inter * 2 >= uni
+        });
+        if pat.len() >= 2 {
+            active += 1;
+            if use_common.is_some() {
+                steady += 1;
+            }
+        }
+        let chosen: Vec<(i64, u8)> = match use_common {
+            Some(c) => c.iter().copied().collect(),
+            None => pat.iter().copied().collect(),
+        };
+        for (k, p) in chosen {
+            let w = cell.get(&(base + k, p)).copied().unwrap_or(0.6);
+            push(base + k, p, vel(w));
+        }
+        // 하이햇: 마디에 넷 이상이면 8분마다 고르게, 적으면 찾은 자리만
+        let nh = hat.get(&b).copied().unwrap_or(0);
+        if nh >= 4 {
+            for k in (0..bar).step_by(2) {
+                let w = cell.get(&(base + k, 42)).copied().unwrap_or(0.4);
+                push(base + k, 42, vel(w * 0.8));
+            }
+        } else {
+            for k in 0..bar {
+                if let Some(&w) = cell.get(&(base + k, 42)) {
+                    push(base + k, 42, vel(w * 0.8));
+                }
+            }
+        }
+    }
+    out.sort_by(|x, y| x.start.total_cmp(&y.start).then(x.pitch.cmp(&y.pitch)));
+    (out, steady as f64 / active.max(1) as f64)
+}
+
+
 
 /// 밴드 곡 고품질 합주: 서버(멜로디·코드)와 내 PC(베이스·드럼 나누기)를 동시에 돌려 악기별 트랙으로 합친다.
 /// path 는 내 PC 의 음원 파일 (링크는 부르는 쪽에서 먼저 받아 둔다). 서버에는 같은 파일을 보내 박이 맞게.
@@ -618,12 +790,19 @@ pub fn transcribe_band(path: &str, prog: Option<&Arc<Progress>>, log: Log) -> Re
     let mut chords = parts.next().unwrap_or_default();
     // 이름은 합주의 악기 고르기(instrument_for_track)가 읽는다
     melody.name = "Vocal (flute)".into();
-    chords.name = "Piano (chords)".into();
     chords.notes = top_three(restrike_at_bars(&chords.notes, grid.bar()), grid.q());
+    // 반주 악기는 원곡 반주에서 가장 큰 소리로 (기타 → 류트, 피아노 → 피아노, 그 밖(현악·신스) → 바이올린)
+    chords.name = match &local {
+        Ok(b) if b.accomp.0 >= b.accomp.1 && b.accomp.0 >= b.accomp.2 && b.accomp.0 >= 0.03 => "Guitar (chords)".into(),
+        Ok(b) if b.accomp.2 > b.accomp.1 && b.accomp.2 >= 0.05 => "Strings (chords)".into(),
+        _ => "Piano (chords)".into(),
+    };
+    say(&format!("반주 악기: {}", match chords.name.as_str() { "Guitar (chords)" => "류트(원곡 기타)", "Strings (chords)" => "바이올린(원곡 현악·신스)", _ => "피아노" }));
     let mut out = vec![melody, chords];
     match local {
-        Ok((bass, hits, bass_share, drum_share)) => {
-            let (bass, drums) = snap_backing(&grid, &bass, &hits);
+        Ok(bk) => {
+            let (bass_share, drum_share) = (bk.bass_share, bk.drum_share);
+            let (bass, drums, steady) = snap_backing(&grid, &bk.bass, &bk.hits);
             // 확실히 들리는 것만 (원곡 악기 유지와 같은 기준)
             if bass.len() >= 30 && bass_share >= 0.03 {
                 say(&format!("베이스: 음 {}개", bass.len()));
@@ -631,11 +810,18 @@ pub fn transcribe_band(path: &str, prog: Option<&Arc<Progress>>, log: Log) -> Re
             } else {
                 say(&format!("베이스: 소리가 작거나 음이 적어 뺌 (크기 {:.0}%)", bass_share * 100.0));
             }
-            if drums.len() >= 16 && drum_share >= 0.03 {
-                say(&format!("드럼: 타격 {}개", drums.len()));
+            // 드럼은 확실하고(크기 5% 이상) 리듬이 고른(기본 리듬을 따르는 마디 35% 이상) 곡에만 넣는다
+            let (drums, steady) = if drum_share >= 0.15 && steady < 0.35 {
+                say(&format!("드럼: 리듬이 어수선해(고른 마디 {:.0}%) 곡의 기본 리듬으로 단순하게", steady * 100.0));
+                (simple_drums(&grid, &bk.hits), 1.0)
+            } else {
+                (drums, steady)
+            };
+            if drums.len() >= 16 && drum_share >= 0.05 && steady >= 0.35 {
+                say(&format!("드럼: 타격 {}개 (고른 마디 {:.0}%)", drums.len(), steady * 100.0));
                 out.push(Part { name: "Drums".into(), program: 0, notes: drums, pedals: vec![], drum: true });
             } else {
-                say(&format!("드럼: 소리가 작거나 타격이 적어 뺌 (크기 {:.0}%)", drum_share * 100.0));
+                say(&format!("드럼: 소리가 작거나 리듬이 고르지 않아 뺌 (크기 {:.0}%, 고른 마디 {:.0}%)", drum_share * 100.0, steady * 100.0));
             }
         }
         Err(e) => {
