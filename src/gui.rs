@@ -424,9 +424,10 @@ pub struct App {
     dialogs: Vec<Dialog>,
     /// 음원 곡을 열며 바꾼 설정의 원래 값 (품질, 격자, 볼륨 단계, 볼륨, 합주, 합주 나누기, 드럼)
     audio_restore: Option<(String, i64, i64, String, bool, String, bool)>,
-    // 유튜브 링크 창
+    // 음원·유튜브 채보 창
     yt_open: bool,
     yt_url: String,
+    audio_file: String,
     // 직접 입력 창
     direct_open: bool,
     direct_saved: Vec<Vec<String>>,
@@ -571,6 +572,7 @@ impl App {
             audio_restore: None,
             yt_open: false,
             yt_url: String::new(),
+            audio_file: String::new(),
             direct_open: false,
             direct_saved: vec![vec![String::new()], vec![String::new()], vec![String::new()]],
             direct_status: String::new(),
@@ -767,7 +769,7 @@ impl App {
             .add_filter("모든 파일", &["*"])
             .pick_file();
         if let Some(p) = picked {
-            self.load(&p.to_string_lossy());
+            self.open_path(&p.to_string_lossy());
         }
     }
 
@@ -785,7 +787,18 @@ impl App {
         }
         let first = usable[0].clone();
         self.load_note = if files.len() > 1 { format!("한 번에 한 파일만 엽니다: {}", base_name(&first)) } else { String::new() };
-        self.load(&first);
+        self.open_path(&first);
+    }
+
+    /// 파일 열기·끌어다 놓기: 음원이면 채보 방식을 고르는 창으로, 나머지는 바로 읽기
+    fn open_path(&mut self, path: &str) {
+        if crate::audio::is_audio_ext(&crate::omr::ext_of(path)) {
+            self.audio_file = path.to_string();
+            self.yt_url.clear();
+            self.yt_open = true;
+        } else {
+            self.load(path);
+        }
     }
 
     fn load(&mut self, path: &str) {
@@ -2975,37 +2988,11 @@ impl App {
             if self.accent(ui, "파일 열기…").on_hover_text("MIDI, MusicXML, 악보 PDF·그림, MML 텍스트, 음원(mp3·m4a·wav 등). 창에 끌어다 놓아도 됩니다").clicked() {
                 self.open_file();
             }
-            if ui.button("유튜브 링크…").on_hover_text("유튜브 링크를 붙여넣으면 소리를 받아 위 '음원' 방식으로 채보합니다").clicked() {
+            if ui.button("음원·유튜브 채보…").on_hover_text("유튜브 링크나 음원 파일(mp3·m4a·wav 등)을 악보·MML로. 창에서 채보 방식(고품질 서버 포함)을 고릅니다").clicked() {
+                self.audio_file.clear();
                 self.yt_open = true;
             }
-            ui.checkbox(&mut self.other.re_ocr, "PDF 다시 인식").on_hover_text("악보 PDF·그림을 열 때 예전 인식 결과를 쓰지 않고 처음부터 다시 인식합니다 (음원·MIDI에는 영향 없음)");
-            let mut am = self.audio_mode;
-            egui::ComboBox::from_id_salt("audio_mode")
-                .selected_text(format!("음원: {}", am.label()))
-                .width(150.0)
-                .show_ui(ui, |ui| {
-                    for m in crate::audio::AudioMode::ALL {
-                        ui.selectable_value(&mut am, m, m.label());
-                    }
-                })
-                .response
-                .on_hover_text("음원(mp3·m4a·wav 등)·유튜브 링크의 채보 방식. 피아노 곡: 피아노 전용 모델. 노래·밴드: 소리를 나눠 멜로디·화음·베이스(또는 원곡 악기별 합주). 고품질(서버): 채보 서버가 멜로디·코드 악보를 만들어 줌 — 하루 10곡까지, 대기 순번이 있을 수 있음. 일반: 어떤 악기든 빠르게");
-            if am == crate::audio::AudioMode::Song {
-                let mut ai = self.audio_ai;
-                if ui.checkbox(&mut ai, "AI 다듬기").on_hover_text("멜로디 라인 유지로 채보한 뒤 Claude(남븝 서버 중계)로 편곡을 한 번 더 다듬습니다. 시간이 더 걸리고 결과가 조금씩 다를 수 있어요").changed() {
-                    self.audio_ai = ai;
-                    let mut cfg = config::load();
-                    cfg.insert("audio_ai".into(), json!(ai));
-                    config::save(&cfg);
-                }
-            }
-            if am != self.audio_mode {
-                self.audio_mode = am;
-                let mut cfg = config::load();
-                cfg.insert("audio_mode".into(), json!(am.key()));
-                config::save(&cfg);
-            }
-            ui.menu_button("MML 넣기 ▼", |ui| {
+            ui.checkbox(&mut self.other.re_ocr, "PDF 다시 인식").on_hover_text("악보 PDF·그림을 열 때 예전 인식 결과를 쓰지 않고 처음부터 다시 인식합니다 (음원·MIDI에는 영향 없음)");            ui.menu_button("MML 넣기 ▼", |ui| {
                 if ui.button("클립보드에서 MML 읽기").clicked() {
                     self.paste_mobile();
                     ui.close_menu();
@@ -3080,6 +3067,8 @@ impl App {
         let p = self.pal;
         let before = self.saved.clone();
         let head = |t: &str| RichText::new(t).font(theme::bold(14.0)).color(p.wine);
+        // 시험용 사진: 접힌 칸도 모두 펼쳐서 찍는다
+        let open_all = std::env::var_os("MABIMML_SHOT_OPEN").is_some();
         egui::ScrollArea::vertical().id_salt("options").auto_shrink([false, false]).show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 6.0;
             // ── 기본
@@ -3223,7 +3212,7 @@ impl App {
             });
 
             // ── 세부 변환
-            egui::CollapsingHeader::new(head("세부 변환")).id_salt("sec_detail").default_open(false).show(ui, |ui| {
+            egui::CollapsingHeader::new(head("세부 변환")).id_salt("sec_detail").default_open(false).open(open_all.then_some(true)).show(ui, |ui| {
                 egui::Grid::new("g_detail").num_columns(2).spacing([10.0, 6.0]).show(ui, |ui| {
                     ui.label("양자화 격자");
                     ui.add_enabled_ui(self.other.quality != QUALITY_AUTO, |ui| {
@@ -3270,7 +3259,7 @@ impl App {
             });
 
             // ── 연주 맞춤
-            egui::CollapsingHeader::new(head("연주 맞춤")).id_salt("sec_play").default_open(false).show(ui, |ui| {
+            egui::CollapsingHeader::new(head("연주 맞춤")).id_salt("sec_play").default_open(false).open(open_all.then_some(true)).show(ui, |ui| {
                 ui.checkbox(&mut self.saved.low_limit, "o2e 아래 음 올리기").on_hover_text("류트 계열에서 안 나는 낮은 음을 옥타브 올립니다");
                 ui.checkbox(&mut self.saved.align, "MIDI 시작을 마디선에 맞추기");
                 ui.horizontal(|ui| {
@@ -3962,44 +3951,107 @@ impl App {
         }
     }
 
+    /// 음원·유튜브 채보 창: 링크나 음원 파일 + 채보 방식을 한 곳에서 고른다
     fn yt_window(&mut self, ctx: &egui::Context) {
         if !self.yt_open {
             return;
         }
+        let p = self.pal;
         let mut open = true;
         let mut go = false;
-        let mode = self.audio_mode;
-        egui::Window::new("유튜브 링크로 열기").open(&mut open).default_width(520.0).resizable(false).collapsible(false).show(ctx, |ui| {
-            ui.label("유튜브 영상 링크를 붙여넣으세요 (예: https://www.youtube.com/watch?v=...)");
-            let r = ui.add(egui::TextEdit::singleline(&mut self.yt_url).desired_width(f32::INFINITY).hint_text("https://"));
-            if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-                go = true;
-            }
-            ui.label(format!("채보 방식: {}  (위쪽 '음원:' 칸에서 바꿀 수 있어요)", mode.label()));
-            ui.label(RichText::new("본인이 쓸 수 있는 영상만 받아 주세요. 처음 한 번은 받기 도구(yt-dlp)를 내려받습니다.").size(11.5));
+        let mut pick = false;
+        let mut mode = self.audio_mode;
+        let mut ai = self.audio_ai;
+        egui::Window::new("음원·유튜브 채보").open(&mut open).default_width(560.0).resizable(false).collapsible(false).show(ctx, |ui| {
+            ui.label(RichText::new("1. 무엇을 채보할까요?").font(theme::bold(13.0)).color(p.wine));
             ui.horizontal(|ui| {
-                if self.accent(ui, "받아서 채보").clicked() {
+                ui.label("유튜브 링크");
+                let r = ui.add(egui::TextEdit::singleline(&mut self.yt_url).desired_width(330.0).hint_text("https://www.youtube.com/watch?v=..."));
+                if r.changed() && !self.yt_url.trim().is_empty() {
+                    self.audio_file.clear();
+                }
+                if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
                     go = true;
                 }
-                if ui.button("클립보드에서 붙여넣기").clicked() {
+                if ui.button("붙여넣기").clicked() {
                     if let Ok(t) = arboard::Clipboard::new().and_then(|mut c| c.get_text()) {
                         self.yt_url = t.trim().to_string();
+                        self.audio_file.clear();
                     }
                 }
             });
+            ui.horizontal(|ui| {
+                ui.label("또는 음원 파일");
+                let name = if self.audio_file.is_empty() { "고르지 않음".to_string() } else { base_name(&self.audio_file) };
+                ui.add(egui::Label::new(RichText::new(name).color(if self.audio_file.is_empty() { p.muted } else { p.ink })).truncate());
+                if ui.button("파일 고르기…").clicked() {
+                    pick = true;
+                }
+            });
+            ui.add_space(6.0);
+            ui.label(RichText::new("2. 채보 방식").font(theme::bold(13.0)).color(p.wine));
+            use crate::audio::AudioMode as M;
+            let rows: [(M, &str); 5] = [
+                (M::Server, "서버가 멜로디·코드 악보를 깔끔하게 만들어요. 노래 곡에 추천 · 하루 10곡 · 차례를 기다릴 수 있어요"),
+                (M::Song, "내 PC에서: 보컬은 멜로디, 반주는 코드로 정리한 화음, 베이스 (한 사람 3파트)"),
+                (M::SongInst, "내 PC에서: 보컬·기타·피아노·베이스·드럼을 악기별 합주로 (확실히 들리는 악기만)"),
+                (M::Piano, "내 PC에서: 피아노 연주 곡 — 피아노 전용 모델이라 가장 정확해요"),
+                (M::General, "내 PC에서: 어떤 악기든 빠르게, 덜 정확"),
+            ];
+            for (m, desc) in rows {
+                ui.horizontal(|ui| {
+                    ui.radio_value(&mut mode, m, RichText::new(m.label()).strong());
+                    ui.label(RichText::new(desc).size(12.0).color(p.muted));
+                });
+            }
+            if mode == M::Song {
+                ui.checkbox(&mut ai, "AI 다듬기 (Claude가 편곡을 한 번 더 다듬음, 시간이 더 걸림)");
+            }
+            ui.add_space(4.0);
+            ui.label(RichText::new("본인이 쓸 수 있는 영상·음원만 넣어 주세요. 처음 한 번은 필요한 파일을 내려받아요.").size(11.5).color(p.muted));
+            ui.horizontal(|ui| {
+                if self.accent(ui, "채보 시작").clicked() {
+                    go = true;
+                }
+            });
         });
+        if pick {
+            if let Some(f) = rfd::FileDialog::new()
+                .set_title("채보할 음원 파일")
+                .add_filter("음원 (mp3·m4a·wav·flac·ogg)", &["mp3", "m4a", "aac", "mp4", "wav", "flac", "ogg", "oga"])
+                .pick_file()
+            {
+                self.audio_file = f.to_string_lossy().into_owned();
+                self.yt_url.clear();
+            }
+        }
+        if mode != self.audio_mode {
+            self.audio_mode = mode;
+            let mut cfg = config::load();
+            cfg.insert("audio_mode".into(), json!(mode.key()));
+            config::save(&cfg);
+        }
+        if ai != self.audio_ai {
+            self.audio_ai = ai;
+            let mut cfg = config::load();
+            cfg.insert("audio_ai".into(), json!(ai));
+            config::save(&cfg);
+        }
         if go {
             let url = self.yt_url.trim().to_string();
             if crate::audio_yt::is_link(&url) {
                 open = false;
                 self.load(&url);
+            } else if !self.audio_file.is_empty() {
+                open = false;
+                let f = self.audio_file.clone();
+                self.load(&f);
             } else {
-                self.status = "https:// 로 시작하는 링크를 넣어 주세요".into();
+                self.status = "유튜브 링크(https://...)를 넣거나 음원 파일을 골라 주세요".into();
             }
         }
         self.yt_open = open;
     }
-
     fn direct_window(&mut self, ctx: &egui::Context) {
         if !self.direct_open {
             return;
@@ -4302,7 +4354,16 @@ impl App {
         let ensemble_shot = std::env::var_os("MABIMML_SHOT_ENSEMBLE").is_some();
         let board_shot = std::env::var("MABIMML_SHOT_FEEDBACK").is_ok_and(|v| v == "board");
         let edit_shot = std::env::var_os("MABIMML_SHOT_EDIT").is_some();
+        let audio_shot = std::env::var_os("MABIMML_SHOT_AUDIO").is_some();
         match step {
+            // 시험용: 음원·유튜브 채보 창
+            0 if audio_shot => {
+                self.yt_open = true;
+                self.yt_url = "https://www.youtube.com/watch?v=wodpaLwL7II".into();
+                wait_ms = 800;
+            }
+            1 if audio_shot => shot = Some("음원_유튜브_채보_창.png"),
+            2 if audio_shot => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
             // 시험용: 피드백 게시판 (가짜 서버 MABIMML_FEEDBACK_URL 로) 목록 → 글 보기 → 글쓰기 → 등록 뒤 목록
             0 if board_shot => {
                 self.fb_open = true;
