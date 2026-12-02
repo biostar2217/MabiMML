@@ -103,6 +103,98 @@ fn find_file(name: &str) -> Option<PathBuf> {
     model_dirs().into_iter().map(|d| d.join(name)).find(|p| p.is_file())
 }
 
+/// 모델·실행기를 받는 곳 (MabiMML GitHub 의 시험판 릴리스, 앱 업데이트 확인에는 안 걸림)
+pub const MODELS_URL: &str = "https://github.com/biostar2217/MabiMML/releases/download/audio-models-v1/";
+
+/// (파일 이름, 바이트 수)
+const MODEL_SIZES: [(&str, u64); 10] = [
+    ("onnxruntime.dll", 23_850_016),
+    ("msvcp140.dll", 553_552),
+    ("msvcp140_1.dll", 35_488),
+    ("vcruntime140.dll", 123_472),
+    ("vcruntime140_1.dll", 47_264),
+    ("basic_pitch.onnx", 230_444),
+    ("crepe_tiny.onnx", 1_963_195),
+    ("piano.onnx", 154_206_657),
+    ("htdemucs_core.onnx", 174_264_717),
+    ("htdemucs_6s_core.onnx", 114_560_299),
+];
+
+fn need_files(mode: AudioMode) -> Vec<&'static str> {
+    let mut v = vec!["onnxruntime.dll", "msvcp140.dll", "msvcp140_1.dll", "vcruntime140.dll", "vcruntime140_1.dll"];
+    match mode {
+        AudioMode::Piano => v.push("piano.onnx"),
+        AudioMode::General => v.push("basic_pitch.onnx"),
+        AudioMode::Song => v.extend(["htdemucs_core.onnx", "basic_pitch.onnx", "crepe_tiny.onnx"]),
+        AudioMode::SongInst => v.extend(["htdemucs_6s_core.onnx", "basic_pitch.onnx", "crepe_tiny.onnx"]),
+    }
+    v
+}
+
+/// 없는 파일을 받아 둔다 (처음 한 번). 받는 동안 진행 막대에 MB 를 보여 줌
+pub fn ensure_files(mode: AudioMode, prog: Option<&Arc<Progress>>, log: Log) -> Result<(), String> {
+    let miss: Vec<&str> = missing_files(mode);
+    if miss.is_empty() {
+        return Ok(());
+    }
+    let size = |n: &str| MODEL_SIZES.iter().find(|m| m.0 == n).map(|m| m.1).unwrap_or(0);
+    let total: u64 = miss.iter().map(|n| size(n)).sum();
+    if let Some(l) = log {
+        l(&format!("음원 기능 처음 준비: 필요한 파일 {}개 받는 중 (약 {}MB, 한 번만)", miss.len(), total / 1_000_000));
+    }
+    let dir = crate::config::home().join(".mabimml-rs-audio");
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let mut b = ureq::AgentBuilder::new().timeout_connect(std::time::Duration::from_secs(20)).user_agent("MabiMML");
+    if let Ok(t) = native_tls::TlsConnector::new() {
+        b = b.tls_connector(Arc::new(t));
+    }
+    let agent = b.build();
+    let mut done: u64 = 0;
+    for name in miss {
+        // 시험용: MABIMML_MODELS_URL 로 받는 곳 바꾸기
+        let base = std::env::var("MABIMML_MODELS_URL").unwrap_or_else(|_| MODELS_URL.to_string());
+        let url = format!("{}{}", base, name);
+        let resp = agent.get(&url).call().map_err(|e| format!("{} 을 받지 못했습니다: {}", name, e))?;
+        let tmp = dir.join(format!("{}.part", name));
+        let mut f = std::fs::File::create(&tmp).map_err(|e| e.to_string())?;
+        let mut r = resp.into_reader();
+        let mut buf = vec![0u8; 1 << 16];
+        let mut got: u64 = 0;
+        loop {
+            use std::io::{Read, Write};
+            if let Some(p) = prog {
+                if p.is_cancelled() {
+                    drop(f);
+                    let _ = std::fs::remove_file(&tmp);
+                    return Err("취소했습니다".into());
+                }
+            }
+            let k = r.read(&mut buf).map_err(|e| format!("{} 받는 중 끊김: {}", name, e))?;
+            if k == 0 {
+                break;
+            }
+            f.write_all(&buf[..k]).map_err(|e| e.to_string())?;
+            got += k as u64;
+            if let Some(p) = prog {
+                if total > 0 {
+                    p.set(Some((done + got) as f64 / total as f64), Some(&format!("모델 받는 중 {}/{}MB", (done + got) / 1_000_000, total / 1_000_000)));
+                }
+            }
+        }
+        drop(f);
+        let want = size(name);
+        if want > 0 && got != want {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(format!("{} 크기가 맞지 않습니다 ({} / {}). 다시 시도해 주세요", name, got, want));
+        }
+        let dst = dir.join(name);
+        let _ = std::fs::remove_file(&dst);
+        std::fs::rename(&tmp, &dst).map_err(|e| e.to_string())?;
+        done += got;
+    }
+    Ok(())
+}
+
 pub fn missing_files(mode: AudioMode) -> Vec<&'static str> {
     let mut need = vec!["onnxruntime.dll"];
     need.push(match mode {
@@ -114,6 +206,9 @@ pub fn missing_files(mode: AudioMode) -> Vec<&'static str> {
     if matches!(mode, AudioMode::Song | AudioMode::SongInst) {
         need.push("basic_pitch.onnx");
     }
+    need.extend(need_files(mode));
+    need.sort();
+    need.dedup();
     need.into_iter().filter(|n| find_file(n).is_none()).collect()
 }
 
@@ -288,6 +383,15 @@ fn ort_init() -> Result<(), String> {
     static INIT: OnceLock<Result<(), String>> = OnceLock::new();
     INIT.get_or_init(|| {
         let dll = find_file("onnxruntime.dll").ok_or("onnxruntime.dll 이 없습니다")?;
+        // onnxruntime 이 쓰는 C++ 런타임(msvcp140 등)을 같은 폴더에서 찾게
+        #[cfg(windows)]
+        if let Some(dir) = dll.parent() {
+            use std::os::windows::ffi::OsStrExt;
+            let w: Vec<u16> = dir.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+            unsafe {
+                windows_sys::Win32::System::LibraryLoader::SetDllDirectoryW(w.as_ptr());
+            }
+        }
         ort::init_from(dll.to_string_lossy().to_string())
             .map_err(|e| format!("onnxruntime 을 불러오지 못했습니다: {}", e))?
             .with_name("mabimml-audio")
@@ -900,6 +1004,7 @@ pub fn parts_to_smf(parts: &[Part], bpm: f64) -> Vec<u8> {
 
 /// 음원 파일 → 채보한 트랙들과 (노래 곡이면) 드럼 타격 시점 (초, 세기)
 pub fn transcribe_parts(path: &str, mode: AudioMode, prog: Option<&Arc<Progress>>, log: Log) -> Result<(Vec<Part>, Vec<(f64, f64)>), String> {
+    ensure_files(mode, prog, log)?;
     let miss = missing_files(mode);
     if !miss.is_empty() {
         return Err(format!(
@@ -986,6 +1091,14 @@ pub fn transcribe_to_smf(path: &str, mode: AudioMode, prog: Option<&Arc<Progress
         }
         None => 120.0,
     };
+    // 노래·밴드 곡: 박마다 코드를 찾아 짧고 튀는 음을 정리 (멜로디 라인 유지는 멜로디·화음·베이스 세 줄로 다시 씀)
+    if matches!(mode, AudioMode::Song | AudioMode::SongInst) {
+        let chords = crate::audio_arrange::arrange(&mut parts, 60.0 / bpm, mode == AudioMode::Song);
+        if let Some(l) = log {
+            let changes = chords.windows(2).filter(|w| w[0] != w[1]).count();
+            l(&format!("코드 찾아 정리함 (코드 바뀜 {}번)", changes));
+        }
+    }
     let smf = parts_to_smf(&parts, bpm);
     // 시험용: 채보한 MIDI 그대로 저장
     if let Some(p) = std::env::var_os("MABIMML_AUDIO_DUMP") {
