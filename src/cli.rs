@@ -260,6 +260,20 @@ fn parse(argv: &[String]) -> Result<Option<Args>, String> {
 }
 
 pub fn main(argv: &[String]) -> i32 {
+    // 관리용(도움말에 없음): AI 중계 서버가 받아 줄 지시문 SHA-256 목록을 만든다
+    if argv.len() == 2 && argv[0] == "--dump-ai-prompts" {
+        use sha2::Digest;
+        let texts = crate::ai::relay_systems(&crate::gui::ai_choices_static());
+        let ids: Vec<String> = texts.iter().map(|t| crate::ai::py_json(&serde_json::json!(format!("{:x}", sha2::Sha256::digest(t.as_bytes()))), None).trim_matches('"').to_string()).collect();
+        let out = serde_json::json!({"version": crate::VERSION, "sha256": ids, "texts": texts});
+        return match std::fs::write(&argv[1], serde_json::to_string_pretty(&out).unwrap()) {
+            Ok(()) => 0,
+            Err(e) => {
+                eprintln!("{}", e);
+                1
+            }
+        };
+    }
     let a = match parse(argv) {
         Ok(Some(a)) => a,
         Ok(None) => return 0,

@@ -288,6 +288,14 @@ pub fn relay_body(params: &Value, version: &str) -> Value {
     json!({"app": "MabiMML", "version": version, "system": system, "messages": messages, "max_tokens": max})
 }
 
+/// 중계 서버가 받아 주는 지시문 전체(설정 도우미·음원 AI 다듬기). 서버는 이 글의 SHA-256 이 허용 목록에 있을 때만 받는다
+/// (앞머리만 흉내 내 다른 용도로 쓰는 것을 막음). 지시문을 바꾸면 `mabimml-cli --dump-ai-prompts` 로 목록을 새로 만들어 서버에 올린다.
+pub fn relay_systems(choices: &Choices) -> Vec<String> {
+    let cmd = relay_body(&build_request("x", &json!({}), &json!({}), None, choices), "x");
+    let arr = relay_body(&json!({"system": crate::audio_arrange::arrange_system(), "messages": [{"role": "user", "content": "x"}]}), "x");
+    [cmd, arr].iter().filter_map(|b| b.get("system").and_then(|s| s.as_str()).map(|s| s.to_string())).collect()
+}
+
 /// 답 글에서 JSON 객체를 꺼낸다 (코드 블록이나 앞뒤 글이 붙어 와도).
 pub fn extract_json(text: &str) -> Result<Value, AIError> {
     let mut t = text.trim().to_string();

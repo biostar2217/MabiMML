@@ -106,12 +106,28 @@ pub fn fetch_quota() -> Result<Quota, String> {
 /// 고품질 채보 서버가 받는 가장 긴 곡 (남븝님 12-02: 6분 넘는 곡은 받지 않음)
 pub const MAX_SECS: f64 = 360.0;
 
+/// 6분 넘는 곡은 전체를 풀기 전에 거절 (파일 머리의 길이 정보로; 모르면 푼 뒤 다시 검사)
+pub fn check_length(path: &str) -> Result<(), String> {
+    if let Some(secs) = crate::audio::probe_secs(path) {
+        if secs > MAX_SECS + 0.05 {
+            return Err(too_long(secs));
+        }
+    }
+    Ok(())
+}
+
+fn too_long(secs: f64) -> String {
+    let s = secs.ceil() as u64;
+    format!("곡이 너무 깁니다 ({}분 {:02}초). 고품질(서버)은 6분까지예요. 앞뒤를 잘라 6분 안으로 만들거나 내 PC 방식을 골라 주세요", s / 60, s % 60)
+}
+
 /// 올릴 소리: 서버는 24 kHz 모노로 읽으므로 그렇게 줄인 16비트 WAV (6분이면 약 17MB, 서버 한도 60MB)
 fn compact_wav(path: &str) -> Result<Vec<u8>, String> {
+    check_length(path)?;
     let (lr, sr) = crate::audio::decode_file(path)?;
     let secs = lr[0].len() as f64 / sr as f64;
-    if secs > MAX_SECS + 0.5 {
-        return Err(format!("곡이 너무 깁니다 ({}분 {:02}초). 고품질(서버)은 6분까지예요. 앞뒤를 잘라 6분 안으로 만들거나 내 PC 방식을 골라 주세요", secs as u64 / 60, secs as u64 % 60));
+    if secs > MAX_SECS + 0.05 {
+        return Err(too_long(secs));
     }
     let mono: Vec<f32> = lr[0].iter().zip(lr[1].iter()).map(|(a, b)| (a + b) * 0.5).collect();
     let y = crate::audio::resample(&mono, sr, 24000);
@@ -149,16 +165,30 @@ fn agent(timeout: u64) -> ureq::Agent {
 /// 서버를 다시 켜는 중(502)·잠깐 몰림(503)·게이트웨이 시간 초과(504)면 몇 초 쉬고 다시 묻는다 (3번까지).
 /// transport: 연결 자체가 끊긴 경우도 다시 할지 (POST 는 서버가 이미 받았을 수 있어 하지 않음)
 pub fn call_retry(
+    f: impl FnMut() -> Result<ureq::Response, ureq::Error>,
+    prog: Option<&Arc<Progress>>,
+    transport: bool,
+) -> Result<ureq::Response, ureq::Error> {
+    call_retry_on(f, prog, transport, &[502, 503, 504])
+}
+
+/// 작업 만들기(POST): 접수 전에 돌려주는 503 만 다시 보낸다 (502·504 는 서버가 이미 받아 횟수를 썼을 수 있음)
+pub fn post_retry(f: impl FnMut() -> Result<ureq::Response, ureq::Error>, prog: Option<&Arc<Progress>>) -> Result<ureq::Response, ureq::Error> {
+    call_retry_on(f, prog, false, &[503])
+}
+
+fn call_retry_on(
     mut f: impl FnMut() -> Result<ureq::Response, ureq::Error>,
     prog: Option<&Arc<Progress>>,
     transport: bool,
+    codes: &[u16],
 ) -> Result<ureq::Response, ureq::Error> {
     const WAITS: [u64; 3] = [3, 6, 10];
     let mut k = 0;
     loop {
         let r = f();
         let again = match &r {
-            Err(ureq::Error::Status(502..=504, _)) => true,
+            Err(ureq::Error::Status(c, _)) => codes.contains(c),
             Err(ureq::Error::Transport(_)) => transport,
             _ => false,
         };
@@ -338,6 +368,10 @@ pub fn result_to_parts(res: &Value) -> Result<(Vec<Part>, Grid), String> {
             if is_chord { chords.notes.push(a) } else { melody.notes.push(a) }
         }
     }
+    // 서버 멜로디는 원래 노래보다 한 옥타브 높게 나온다 (Blueming C4→C5 등, 8600 시험에서도 +12) → 한 옥타브 내려 원래 높이로
+    for n in melody.notes.iter_mut() {
+        n.pitch = n.pitch.saturating_sub(12).max(24);
+    }
     melody.notes.sort_by(|a, b| a.start.total_cmp(&b.start).then(b.pitch.cmp(&a.pitch)));
     chords.notes.sort_by(|a, b| a.start.total_cmp(&b.start).then(a.pitch.cmp(&b.pitch)));
     if melody.notes.is_empty() && chords.notes.is_empty() {
@@ -369,9 +403,9 @@ fn submit_and_wait(path_or_url: &str, prog: Option<&Arc<Progress>>, log: Log) ->
         match r {
             Err(ureq::Error::Status(429, resp)) => {
                 let v: Value = resp.into_json().unwrap_or(Value::Null);
-                if v.get("job_id").is_some() {
-                    say("이미 보낸 곡이 있어 그 곡의 결과를 기다립니다 (한 사람 1곡)");
-                    Ok(v)
+                // 이미 보낸 곡(다른 곡일 수 있음)의 작업은 이어받지 않는다: 두 곡이 한 악보로 섞이던 문제
+                if v.get("job_id").is_some() && v.get("error").is_none() {
+                    Err("이미 채보 중인 곡이 있어요. 그 곡이 끝난 뒤 다시 해 주세요".to_string())
                 } else {
                     // 하루 횟수 다 씀 등: 서버 안내 + 다시 쓸 시각
                     let mut m = v.get("error").and_then(|e| e.as_str()).unwrap_or("채보 서버가 바쁩니다. 잠시 뒤 다시 해 보세요").to_string();
@@ -387,7 +421,7 @@ fn submit_and_wait(path_or_url: &str, prog: Option<&Arc<Progress>>, log: Log) ->
         }
     };
     let created = if crate::audio_yt::is_link(path_or_url) {
-        send(call_retry(|| ag.post(&format!("{}/api/v1/jobs", base)).set("X-Client-Id", &cid).set("X-Speed", &spd).send_json(json!({ "url": path_or_url.trim(), "speed": spd })), prog, false))?
+        send(post_retry(|| ag.post(&format!("{}/api/v1/jobs", base)).set("X-Client-Id", &cid).set("X-Speed", &spd).send_json(json!({ "url": path_or_url.trim(), "speed": spd })), prog))?
     } else {
         say("음원을 줄여서 보내는 중 (24kHz 모노)");
         let bytes = compact_wav(path_or_url)?;
@@ -398,7 +432,7 @@ fn submit_and_wait(path_or_url: &str, prog: Option<&Arc<Progress>>, log: Log) ->
         let name = format!("{}.wav", stem);
         // 헤더에는 ASCII 만: 이름은 퍼센트 인코딩
         let enc: String = name.bytes().map(|b| if b.is_ascii_alphanumeric() || b".-_".contains(&b) { (b as char).to_string() } else { format!("%{:02X}", b) }).collect();
-        send(call_retry(|| ag.post(&format!("{}/api/v1/jobs", base)).set("Content-Type", "audio/wav").set("X-Filename", &enc).set("X-Client-Id", &cid).set("X-Speed", &spd).send_bytes(&bytes), prog, false))?
+        send(post_retry(|| ag.post(&format!("{}/api/v1/jobs", base)).set("Content-Type", "audio/wav").set("X-Filename", &enc).set("X-Client-Id", &cid).set("X-Speed", &spd).send_bytes(&bytes), prog))?
     };
     if let Some(n) = created.get("remaining_today").and_then(|v| v.as_i64()) {
         say(&format!("오늘 남은 고품질 채보 횟수: {}번 (한국 시간 자정에 다시 채워져요)", n));
@@ -550,6 +584,7 @@ pub fn transcribe_band(path: &str, prog: Option<&Arc<Progress>>, log: Log) -> Re
             l(m);
         }
     };
+    check_length(path)?;
     crate::audio::ensure_files(AudioMode::ServerBand, prog, log)?;
     let miss = crate::audio::missing_files(AudioMode::ServerBand);
     if !miss.is_empty() {

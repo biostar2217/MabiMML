@@ -339,12 +339,7 @@ pub fn ai_prompt(parts: &[Part], beat: f64, bpm: f64, chords: &[Chord]) -> (Stri
         let s: Vec<String> = c.iter().map(|x| x.map(|(r, m)| format!("{}{}", names[r as usize], if m { "m" } else { "" })).unwrap_or("-".into())).collect();
         bars.push(format!("{}:{}", k + 1, s.join(" ")));
     }
-    let system = "너는 마비노기 MML 편곡가다. 음원에서 자동 채보한 곡을 연주하기 좋게 다듬는다.\n\
-규칙: 줄은 melody·harmony·bass 셋, 줄마다 한 번에 한 음(단음). 음은 [시작, 길이, MIDI음높이], 단위는 16분음표 한 칸.\n\
-멜로디는 원곡 노래이니 음높이와 리듬을 함부로 바꾸지 말고, 분명히 잘못 들어간 음(튀는 음, 너무 짧은 조각)만 고치거나 뺀다.\n\
-harmony 는 코드 음으로 멜로디를 받쳐 주고, bass 는 근음 중심으로 리듬을 단순하게. 음역: melody 48~96, harmony 52~76, bass 36~60.\n\
-곡 길이와 박은 그대로 둔다. 답은 JSON 객체 하나 {\"melody\":[...],\"harmony\":[...],\"bass\":[...]} 로만 쓴다."
-        .to_string();
+    let system = arrange_system();
     let user = format!(
         "빠르기 {} BPM, 4/4박. 마디별 코드(박마다): {}\nmelody: {}\nharmony: {}\nbass: {}",
         bpm.round(),
@@ -354,6 +349,16 @@ harmony 는 코드 음으로 멜로디를 받쳐 주고, bass 는 근음 중심�
         line("Bass")
     );
     (system, user)
+}
+
+/// 음원 채보 AI 다듬기의 지시문 (서버는 이 글과 똑같은 지시문만 받는다)
+pub fn arrange_system() -> String {
+    "너는 마비노기 MML 편곡가다. 음원에서 자동 채보한 곡을 연주하기 좋게 다듬는다.\n\
+규칙: 줄은 melody·harmony·bass 셋, 줄마다 한 번에 한 음(단음). 음은 [시작, 길이, MIDI음높이], 단위는 16분음표 한 칸.\n\
+멜로디는 원곡 노래이니 음높이와 리듬을 함부로 바꾸지 말고, 분명히 잘못 들어간 음(튀는 음, 너무 짧은 조각)만 고치거나 뺀다.\n\
+harmony 는 코드 음으로 멜로디를 받쳐 주고, bass 는 근음 중심으로 리듬을 단순하게. 음역: melody 48~96, harmony 52~76, bass 36~60.\n\
+곡 길이와 박은 그대로 둔다. 답은 JSON 객체 하나 {\"melody\":[...],\"harmony\":[...],\"bass\":[...]} 로만 쓴다."
+        .to_string()
 }
 
 /// AI 답을 검사해서 세 줄을 바꾼다. 모양이 이상하면 바꾸지 않고 Err.

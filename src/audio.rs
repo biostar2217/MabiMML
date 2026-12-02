@@ -294,6 +294,26 @@ pub fn missing_files(mode: AudioMode) -> Vec<&'static str> {
 // ---------------------------------------------------------------- 소리 읽기
 
 /// 파일을 읽어 [왼쪽, 오른쪽] f32 와 샘플레이트로 (모노 파일은 같은 소리 두 개)
+/// 파일 머리의 정보로 곡 길이(초)만 본다 (전체를 풀지 않음). 모르면 None
+pub fn probe_secs(path: &str) -> Option<f64> {
+    use symphonia::core::formats::FormatOptions;
+    use symphonia::core::io::MediaSourceStream;
+    use symphonia::core::meta::MetadataOptions;
+    use symphonia::core::probe::Hint;
+    let file = std::fs::File::open(path).ok()?;
+    let mss = MediaSourceStream::new(Box::new(file), Default::default());
+    let mut hint = Hint::new();
+    if let Some(e) = Path::new(path).extension().and_then(|e| e.to_str()) {
+        hint.with_extension(e);
+    }
+    let probed = symphonia::default::get_probe().format(&hint, mss, &FormatOptions::default(), &MetadataOptions::default()).ok()?;
+    let t = probed.format.tracks().iter().find(|t| t.codec_params.codec != symphonia::core::codecs::CODEC_TYPE_NULL)?;
+    let p = &t.codec_params;
+    let frames = p.n_frames?;
+    let sr = p.sample_rate? as f64;
+    (sr > 0.0).then(|| frames as f64 / sr)
+}
+
 pub fn decode_file(path: &str) -> Result<([Vec<f32>; 2], u32), String> {
     use symphonia::core::audio::SampleBuffer;
     use symphonia::core::codecs::DecoderOptions;
@@ -590,6 +610,9 @@ pub fn piano_infer(audio16k: &[f32], prog: Option<&Arc<Progress>>) -> Result<Pia
             };
             out.extend_from_slice(&d[b * cols..e * cols]);
         }
+        // 원래 길이 뒤의 채움(무음) 프레임은 버린다 (100 fps)
+        let keep = (len.div_ceil(PT_SR as usize / 100) + 1).min(out.len() / cols);
+        out.truncate(keep * cols);
         let rows = out.len() / cols;
         Mat { rows, cols, v: out }
     };
@@ -602,7 +625,23 @@ pub fn piano_infer(audio16k: &[f32], prog: Option<&Arc<Progress>>) -> Result<Pia
     Ok(PianoOut { onset, offset, frame, velocity, p_offset, p_frame })
 }
 
-fn binarize(x: &[f32], threshold: f32, neighbour: usize) -> (Vec<bool>, Vec<f32>) {
+fn binarize(x0: &[f32], threshold: f32, neighbour: usize) -> (Vec<bool>, Vec<f32>) {
+    let mut x = vec![0f32; neighbour];
+    x.extend_from_slice(x0);
+    let (b, sh) = binarize_inner(&x, threshold, neighbour);
+    let mut b: Vec<bool> = b[neighbour..].to_vec();
+    let mut sh: Vec<f32> = sh[neighbour..].to_vec();
+    if b.first() == Some(&true) && b.len() > 1 {
+        b[0] = false;
+        if !b[1] {
+            b[1] = true;
+            sh[1] = 0.0;
+        }
+    }
+    (b, sh)
+}
+
+fn binarize_inner(x: &[f32], threshold: f32, neighbour: usize) -> (Vec<bool>, Vec<f32>) {
     let n = x.len();
     let mut b = vec![false; n];
     let mut sh = vec![0f32; n];

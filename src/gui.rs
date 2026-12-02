@@ -434,6 +434,8 @@ pub struct App {
     yt_err: String,
     /// 트랙 배정 칸을 펼쳤는지
     tracks_open: bool,
+    /// AI 에게 물을 때의 곡 경로와 MML (답이 올 때 다른 곡·다른 글이면 적용하지 않는다)
+    ai_for: Option<(String, Vec<String>)>,
     /// 고품질 서버 남은 횟수 (채보 창을 열 때 새로 받음)
     quota: Option<crate::audio_server::Quota>,
     quota_rx: Option<Receiver<Result<crate::audio_server::Quota, String>>>,
@@ -584,6 +586,7 @@ impl App {
             yt_url: String::new(),
             yt_err: String::new(),
             tracks_open: false,
+            ai_for: None,
             quota: None,
             quota_rx: None,
             audio_file: String::new(),
@@ -2488,7 +2491,11 @@ impl App {
         let Some(res) = self.edited_result() else { return };
         if let Some(folder) = rfd::FileDialog::new().set_title("악보를 저장할 폴더 선택").pick_folder() {
             match write_split(&res, &folder.to_string_lossy(), &stem(&self.path)) {
-                Ok(paths) => self.status = format!("악보 {}장과 전체 파일을 저장했습니다", paths.len() - 1),
+                Ok(paths) => {
+                    let extra: Vec<&String> = paths.iter().filter(|p| p.starts_with('(')).collect();
+                    let n = paths.len() - extra.len();
+                    self.status = format!("악보 {}장과 전체 파일을 저장했습니다{}", n.saturating_sub(1), extra.first().map(|e| format!(" {}", e)).unwrap_or_default());
+                }
                 Err(e) => self.error("저장 실패", &e.to_string()),
             }
         }
@@ -2526,6 +2533,10 @@ impl App {
     }
 
     fn direct_convert(&mut self) {
+        if self.loading.is_some() {
+            self.direct_status = "파일을 불러오는 중이에요. 끝난 뒤 다시 눌러 주세요".into();
+            return;
+        }
         let Some((parts, joined)) = self.direct_parts() else { return };
         self.saved.keep_original = true;
         self.save_settings();
@@ -2551,6 +2562,13 @@ impl App {
 
     // ---------- AI ----------
     fn ai_choices(&self) -> ai::Choices {
+        ai_choices_static()
+    }
+}
+
+/// AI 명령에 알려 주는 설정 고르기 목록 (정해진 값이라 서버 허용 지시문 목록을 만들 때도 쓴다)
+pub fn ai_choices_static() -> ai::Choices {
+    {
         let mut c = ai::Choices::new();
         c.insert("instrument".into(), INSTRUMENTS.iter().map(|i| i.0.to_string()).collect());
         let mut q: Vec<String> = QUALITY_PRESETS.iter().map(|q| q.0.to_string()).collect();
@@ -2568,7 +2586,9 @@ impl App {
         c.insert("drum_style".into(), crate::convert::DRUM_STYLES.iter().map(|x| x.to_string()).collect());
         c
     }
+}
 
+impl App {
     fn ai_state(&self) -> serde_json::Map<String, Value> {
         let o = &self.other;
         let s = &self.saved;
@@ -2679,6 +2699,7 @@ impl App {
         let body = ai::build_request(&command, &Value::Object(self.ai_state()), &info, mml.as_ref(), &choices);
         let (tx, rx) = channel();
         self.ai_rx = Some(rx);
+        self.ai_for = Some((self.path.clone(), self.score_texts.clone()));
         self.ai_label = "Claude가 생각하는 중…".into();
         std::thread::spawn(move || {
             let r = ai::ask_relay(&body, VERSION, &relay).map(|d| ai::changes_to_dict(&d, &choices)).map_err(|e| e.0);
@@ -2871,14 +2892,26 @@ impl App {
         let Some(rx) = &self.ai_rx else { return };
         let Ok(r) = rx.try_recv() else { return };
         self.ai_rx = None;
+        // 묻는 동안 다른 곡을 열었으면 그 곡에 적용하지 않는다
+        let asked = self.ai_for.take();
+        if asked.as_ref().is_some_and(|(p, _)| *p != self.path) {
+            self.ai_label = "AI 답이 왔지만 그사이 다른 곡을 열어서 적용하지 않았어요".into();
+            return;
+        }
+        let same_text = asked.as_ref().is_none_or(|(_, t)| *t == self.score_texts);
         match r {
             Err(e) => self.ai_label = e,
             Ok(data) => {
                 let choices = self.ai_choices();
                 let (changes, rejected) = ai::validate(&data, &choices);
                 let reply = data.get("reply").and_then(|v| v.as_str()).unwrap_or("").to_string();
-                let edits = ai::mml_edits(&data);
+                let mut edits = ai::mml_edits(&data);
                 let mut note = reply;
+                if !edits.is_empty() && !same_text {
+                    // 묻는 사이 MML 이 바뀌었으면 옛 글 기준의 고침을 새 글에 덮어쓰지 않는다
+                    edits.clear();
+                    note = format!("{} (묻는 사이 MML이 바뀌어 MML 고침은 적용하지 않았어요)", note).trim().to_string();
+                }
                 if !changes.is_empty() {
                     self.ai_undo = Some(self.ai_state());
                     self.ai_undo_texts = None;
@@ -4158,7 +4191,9 @@ impl App {
                 }
             }
             if mode == M::Song {
-                ui.checkbox(&mut ai, "AI 다듬기 (Claude가 편곡을 한 번 더 다듬음, 시간이 더 걸림)");
+                ui.checkbox(&mut ai, "AI 다듬기 (Claude가 편곡을 한 번 더 다듬음, 시간이 더 걸림)")
+                    .on_hover_text("켜면 채보한 멜로디·화음·베이스의 음(높이·시작·길이)과 코드를 AI 중계 서버로 보내 Claude가 다듬어요. 음원 소리는 보내지 않아요");
+                ui.label(RichText::new("   켜면 채보한 음 정보가 AI 서버로 가요 (소리 파일은 안 감)").size(11.5).color(p.muted));
             }
             ui.add_space(4.0);
             ui.label(RichText::new("본인이 쓸 수 있는 영상·음원만 넣어 주세요. 처음 한 번은 필요한 파일을 내려받아요.").size(11.5).color(p.muted));

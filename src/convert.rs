@@ -11,7 +11,7 @@ use crate::arrange::{
     remove_unison_clashes, skyline, split_voices, BeatGrid,
 };
 use crate::encoder::{encode_part, EncodeStyle, VolumeMode};
-use crate::midi_io::{read_midi, write_midi};
+use crate::midi_io::read_midi;
 use crate::mml_parser::{octave_problems, parse_part};
 use crate::mml_split::{out_of_game_range, split_mml, transpose_mml};
 use crate::mobile_io::{is_mml_text, read_mobile_mml};
@@ -627,7 +627,8 @@ pub fn align_song(song: &Song) -> (Song, Vec<String>) {
     if onsets.is_empty() {
         return (song.clone(), vec![]);
     }
-    let first = onsets.iter().cloned().fold(f64::INFINITY, f64::min);
+    // 앞 빈 마디는 드럼까지 보고 센다 (드럼 전주가 있는 곡에서 드럼을 잘라 버리던 문제). 박 맞추기는 선율 음으로
+    let first = song.tracks.iter().flat_map(|t| t.notes.iter().map(|n| n.start)).fold(f64::INFINITY, f64::min);
     let stepn = (onsets.len() / 2000).max(1);
     let sample: Vec<f64> = onsets.iter().step_by(stepn).copied().collect();
     let cost = |shift: f64| -> f64 {
@@ -2784,7 +2785,10 @@ pub fn write_split(result: &ConvResult, folder: &str, name: &str) -> Res<Vec<Str
         files.push((path, format!("// {}악보 {}/{} 글자 수: {}\n{}\n", who, k, total, parts.join(" / "), s.clipboard())));
     }
     files.push((Path::new(folder).join(format!("{}_전체.txt", name)), result.text() + "\n"));
-    let tmp_of = |p: &Path| PathBuf::from(format!("{}.tmp", p.to_string_lossy()));
+    // 임시·백업 이름은 이번 저장만의 것 (같은 폴더에 두 앱이 동시에 저장해도 서로의 파일을 덮지 않게)
+    let tag = format!("{}-{}", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0));
+    let tmp_of = |p: &Path| PathBuf::from(format!("{}.{}.tmp", p.to_string_lossy(), tag));
+    let bak_of = |p: &Path| PathBuf::from(format!("{}.{}.bak", p.to_string_lossy(), tag));
     for (i, (p, body)) in files.iter().enumerate() {
         if let Err(e) = crate::pyfmt::write_text(&tmp_of(p), body.clone()) {
             for (q, _) in &files[..=i] {
@@ -2793,19 +2797,63 @@ pub fn write_split(result: &ConvResult, folder: &str, name: &str) -> Res<Vec<Str
             return Err(msg(e));
         }
     }
-    // 이번 결과에 없는 옛 장 파일(장 수가 줄었을 때, 세 자리 번호 포함)만 지운다
+    // 이번 결과에 없는 옛 장 파일(장 수가 줄었을 때, 세 자리 번호 포함)
     let pat = regex::Regex::new(&format!(r"^{}_악보[0-9]{{2,}}\.txt$", regex::escape(name))).unwrap();
-    if let Ok(rd) = std::fs::read_dir(folder) {
-        for e in rd.flatten() {
-            if pat.is_match(&e.file_name().to_string_lossy()) && !files.iter().any(|(p, _)| p.file_name() == Some(e.file_name().as_os_str())) {
-                let _ = std::fs::remove_file(e.path());
+    let stale: Vec<PathBuf> = std::fs::read_dir(folder)
+        .map(|rd| {
+            rd.flatten()
+                .filter(|e| pat.is_match(&e.file_name().to_string_lossy()) && !files.iter().any(|(p, _)| p.file_name() == Some(e.file_name().as_os_str())))
+                .map(|e| e.path())
+                .collect()
+        })
+        .unwrap_or_default();
+    // 옛 파일은 모두 .bak 으로 옮겨 두고 새 파일로 바꾼다. 중간에 실패하면 옛 묶음을 그대로 되돌린다
+    let mut moved: Vec<PathBuf> = Vec::new();
+    let mut placed: Vec<PathBuf> = Vec::new();
+    let olds: Vec<PathBuf> = files.iter().map(|(p, _)| p.clone()).chain(stale.iter().cloned()).filter(|p| p.exists()).collect();
+    let mut fail: Option<std::io::Error> = None;
+    for p in &olds {
+        match std::fs::rename(p, bak_of(p)) {
+            Ok(()) => moved.push(p.clone()),
+            Err(e) => {
+                fail = Some(e);
+                break;
             }
         }
     }
-    let mut paths = Vec::new();
-    for (p, _) in &files {
-        std::fs::rename(tmp_of(p), p).map_err(msg)?;
-        paths.push(p.to_string_lossy().into_owned());
+    if fail.is_none() {
+        for (p, _) in &files {
+            match std::fs::rename(tmp_of(p), p) {
+                Ok(()) => placed.push(p.clone()),
+                Err(e) => {
+                    fail = Some(e);
+                    break;
+                }
+            }
+        }
+    }
+    if let Some(e) = fail {
+        for p in &placed {
+            let _ = std::fs::remove_file(p);
+        }
+        for p in &moved {
+            let _ = std::fs::rename(bak_of(p), p);
+        }
+        for (p, _) in &files {
+            let _ = std::fs::remove_file(tmp_of(p));
+        }
+        return Err(msg(format!("저장하지 못해 이전 악보 파일을 그대로 두었습니다: {}", e)));
+    }
+    let mut left = Vec::new();
+    for p in &moved {
+        if std::fs::remove_file(bak_of(p)).is_err() {
+            left.push(bak_of(p).to_string_lossy().into_owned());
+        }
+    }
+    let mut paths: Vec<String> = files.iter().map(|(p, _)| p.to_string_lossy().into_owned()).collect();
+    if !left.is_empty() {
+        // 백업을 지우지 못한 경우: 저장은 됐으므로 알리기만 (목록 끝에 표시)
+        paths.push(format!("(지우지 못한 이전 파일 {}개)", left.len()));
     }
     Ok(paths)
 }
@@ -2862,19 +2910,9 @@ pub fn preview_midi(scores: &[Score], shift: i64, program: i64, flat_tempo: bool
     Ok(crate::midi_io::midi_bytes(&parts, &tempos, if program != 0 { Some(&progs) } else { None }, flat_tempo))
 }
 
+/// 미리듣기 MIDI 파일 저장: 앱에서 듣는 것과 같은 바이트(합주자별 악기·드럼 10번 채널)로 쓴다
 pub fn write_preview(scores: &[Score], path: &str, shift: i64, program: i64, flat_tempo: bool) -> Res<usize> {
-    let (parts, tempos) = {
-        let (mut parts, tempos) = scores_to_notes(scores)?;
-        if shift != 0 {
-            for p in parts.iter_mut() {
-                for n in p.iter_mut() {
-                    n.pitch += shift;
-                }
-            }
-        }
-        (parts, tempos)
-    };
-    let tempos = if tempos.is_empty() { vec![(0.0, 120.0)] } else { tempos };
-    let progs = vec![program; parts.len()];
-    Ok(write_midi(path, &parts, &tempos, if program != 0 { Some(&progs) } else { None }, flat_tempo)?)
+    let (bytes, skipped) = preview_midi(scores, shift, program, flat_tempo)?;
+    std::fs::write(path, bytes).map_err(msg)?;
+    Ok(skipped)
 }
