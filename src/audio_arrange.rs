@@ -290,6 +290,80 @@ pub fn arrange(parts: &mut Vec<Part>, beat: f64, melody_mode: bool) -> Vec<Chord
     chords
 }
 
+// ---------------------------------------------------------------- AI 다듬기 (선택, 기본 끔)
+
+/// 정리된 세 줄(멜로디·화음·베이스)을 16분음표 단위 글자로 만들어 Claude 에게 다듬기를 묻는 글.
+/// 답은 같은 모양의 JSON. 소리는 보내지 않는다 (Claude 는 소리를 못 받음).
+pub fn ai_prompt(parts: &[Part], beat: f64, bpm: f64, chords: &[Chord]) -> (String, String) {
+    let s16 = beat / 4.0;
+    let line = |name: &str| -> String {
+        let notes = parts.iter().find(|p| p.name.starts_with(name)).map(|p| p.notes.clone()).unwrap_or_default();
+        let v: Vec<String> = notes
+            .iter()
+            .map(|n| format!("[{},{},{}]", (n.start / s16).round() as i64, (((n.end - n.start) / s16).round() as i64).max(1), n.pitch))
+            .collect();
+        format!("[{}]", v.join(","))
+    };
+    let names = ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"];
+    let mut bars = Vec::new();
+    for (k, c) in chords.chunks(4).enumerate() {
+        let s: Vec<String> = c.iter().map(|x| x.map(|(r, m)| format!("{}{}", names[r as usize], if m { "m" } else { "" })).unwrap_or("-".into())).collect();
+        bars.push(format!("{}:{}", k + 1, s.join(" ")));
+    }
+    let system = "너는 마비노기 MML 편곡가다. 음원에서 자동 채보한 곡을 연주하기 좋게 다듬는다.\n\
+규칙: 줄은 melody·harmony·bass 셋, 줄마다 한 번에 한 음(단음). 음은 [시작, 길이, MIDI음높이], 단위는 16분음표 한 칸.\n\
+멜로디는 원곡 노래이니 음높이와 리듬을 함부로 바꾸지 말고, 분명히 잘못 들어간 음(튀는 음, 너무 짧은 조각)만 고치거나 뺀다.\n\
+harmony 는 코드 음으로 멜로디를 받쳐 주고, bass 는 근음 중심으로 리듬을 단순하게. 음역: melody 48~96, harmony 52~76, bass 36~60.\n\
+곡 길이와 박은 그대로 둔다. 답은 JSON 객체 하나 {\"melody\":[...],\"harmony\":[...],\"bass\":[...]} 로만 쓴다."
+        .to_string();
+    let user = format!(
+        "빠르기 {} BPM, 4/4박. 마디별 코드(박마다): {}\nmelody: {}\nharmony: {}\nbass: {}",
+        bpm.round(),
+        bars.join(" | "),
+        line("Vocal"),
+        line("Harmony"),
+        line("Bass")
+    );
+    (system, user)
+}
+
+/// AI 답을 검사해서 세 줄을 바꾼다. 모양이 이상하면 바꾸지 않고 Err.
+pub fn ai_apply(answer: &serde_json::Value, beat: f64, parts: &mut Vec<Part>) -> Result<(), String> {
+    let s16 = beat / 4.0;
+    let total16 = parts.iter().flat_map(|p| p.notes.iter().map(|n| n.end)).fold(0.0, f64::max) / s16 + 64.0;
+    let read = |key: &str, lo: i64, hi: i64| -> Result<Vec<ANote>, String> {
+        let arr = answer.get(key).and_then(|v| v.as_array()).ok_or(format!("AI 답에 {} 줄이 없습니다", key))?;
+        let mut v = Vec::new();
+        for x in arr {
+            let a = x.as_array().filter(|a| a.len() == 3).ok_or("AI 답의 음 모양이 이상합니다")?;
+            let (s, l, p) = (a[0].as_i64(), a[1].as_i64(), a[2].as_i64());
+            let (Some(s), Some(l), Some(p)) = (s, l, p) else { return Err("AI 답의 숫자가 이상합니다".into()) };
+            if s < 0 || l < 1 || (s + l) as f64 > total16 || p < lo || p > hi {
+                continue; // 범위 밖 음은 버림
+            }
+            v.push(ANote { start: s as f64 * s16, end: (s + l) as f64 * s16, pitch: p as u8, vel: 90 });
+        }
+        Ok(quantize_mono(&v, s16, s16))
+    };
+    let mel = read("melody", 36, 108)?;
+    let har = read("harmony", 36, 96)?;
+    let bas = read("bass", 24, 72)?;
+    // 멜로디가 원래보다 너무 줄면 믿지 않음
+    let before = parts.iter().find(|p| p.name.starts_with("Vocal")).map(|p| p.notes.len()).unwrap_or(0);
+    if before > 0 && mel.len() * 2 < before {
+        return Err(format!("AI가 멜로디를 너무 많이 지웠습니다 ({} → {}). 원래 결과를 씁니다", before, mel.len()));
+    }
+    for p in parts.iter_mut() {
+        if p.name.starts_with("Vocal") {
+            p.notes = mel.clone();
+        } else if p.name.starts_with("Harmony") {
+            p.notes = har.clone();
+        } else if p.name.starts_with("Bass") {
+            p.notes = bas.clone();
+        }
+    }
+    Ok(())
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -316,6 +390,25 @@ mod tests {
         let v = quantize_mono(&[n(0.01, 0.2, 60), n(0.26, 0.5, 60), n(0.5, 0.52, 70)], 0.125, 0.125);
         assert_eq!(v.len(), 1);
         assert_eq!(v[0].pitch, 60);
+    }
+
+    #[test]
+    fn ai_answer_checked() {
+        let mut parts = vec![
+            Part { name: "Vocal".into(), notes: vec![n(0.0, 0.5, 60), n(0.5, 1.0, 62)], ..Default::default() },
+            Part { name: "Harmony".into(), notes: vec![n(0.0, 1.0, 64)], ..Default::default() },
+            Part { name: "Bass".into(), notes: vec![n(0.0, 1.0, 48)], ..Default::default() },
+        ];
+        let beat = 0.5;
+        let (_, user) = ai_prompt(&parts, beat, 120.0, &[Some((0, false)), Some((0, false))]);
+        assert!(user.contains("melody: [[0,4,60],[4,4,62]]"));
+        let ok = serde_json::json!({"melody": [[0, 4, 60], [4, 4, 62]], "harmony": [[0, 8, 64]], "bass": [[0, 8, 48], [0, 2, 200]]});
+        ai_apply(&ok, beat, &mut parts).unwrap();
+        assert_eq!(parts[2].notes.len(), 1);
+        let bad = serde_json::json!({"reply": "hi"});
+        assert!(ai_apply(&bad, beat, &mut parts).is_err());
+        let wiped = serde_json::json!({"melody": [], "harmony": [], "bass": []});
+        assert!(ai_apply(&wiped, beat, &mut parts).is_err());
     }
 
     #[test]

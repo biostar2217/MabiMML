@@ -155,11 +155,13 @@ pub struct LoadOpts<'a> {
     pub progress: Option<Arc<Progress>>,
     /// 음원 파일을 열 때 채보 방식
     pub audio_mode: crate::audio::AudioMode,
+    /// 음원 채보 뒤 AI로 편곡 다듬기 (선택, 기본 끔)
+    pub audio_ai: bool,
 }
 
 impl Default for LoadOpts<'_> {
     fn default() -> Self {
-        LoadOpts { audiveris: None, log: None, keep_omr: true, pedal: true, expression: true, re_ocr: false, progress: None, audio_mode: Default::default() }
+        LoadOpts { audiveris: None, log: None, keep_omr: true, pedal: true, expression: true, re_ocr: false, progress: None, audio_mode: Default::default(), audio_ai: false }
     }
 }
 
@@ -241,7 +243,7 @@ pub fn load_song(path: &str, o: &LoadOpts) -> Res<Song> {
         return Ok(song);
     }
     if crate::audio::is_audio_ext(&ext) {
-        let smf = crate::audio::transcribe_to_smf(path, o.audio_mode, o.progress.as_ref(), o.log).map_err(|e| {
+        let smf = crate::audio::transcribe_to_smf(path, o.audio_mode, o.audio_ai, o.progress.as_ref(), o.log).map_err(|e| {
             if o.progress.as_ref().is_some_and(|p| p.is_cancelled()) { ConvError::Cancelled } else { ConvError::Msg(e) }
         })?;
         let mut song = crate::midi_io::read_midi_bytes(&smf, o.pedal, o.expression)?;

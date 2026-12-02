@@ -395,6 +395,8 @@ pub struct App {
     other: Other,
     /// 음원 파일 채보 방식 (설정 파일 audio_mode 에 기억)
     audio_mode: crate::audio::AudioMode,
+    /// 음원 채보 뒤 AI 다듬기 (설정 audio_ai, 기본 끔)
+    audio_ai: bool,
     default_saved: Saved,
     update_on_start: bool,
     song: Option<Song>,
@@ -543,6 +545,7 @@ impl App {
             saved,
             other: Other::default(),
             audio_mode: crate::audio::AudioMode::from_key(config::load().get("audio_mode").and_then(|v| v.as_str()).unwrap_or("piano")),
+            audio_ai: config::load().get("audio_ai").and_then(|v| v.as_bool()).unwrap_or(false),
             update_on_start: updater::auto_check_enabled(&config::load()),
             song: None,
             path: String::new(),
@@ -798,6 +801,7 @@ impl App {
         let omr_new = will_recognize(path, true, re_ocr);
         let is_audio = crate::audio::is_audio_ext(&crate::omr::ext_of(path)) || crate::audio_yt::is_link(path);
         let audio_mode = self.audio_mode;
+        let audio_ai = self.audio_ai;
         let prog = if is_audio {
             Progress::new(&["음원 채보 중", "MML 만드는 중"], Some(&[90.0, 10.0]))
         } else if omr_new {
@@ -816,7 +820,7 @@ impl App {
             let log = move |m: &str| {
                 let _ = ltx.lock().unwrap().send(m.to_string());
             };
-            let opts = LoadOpts { re_ocr, audio_mode, progress: Some(p2.clone()), log: Some(&log), ..Default::default() };
+            let opts = LoadOpts { re_ocr, audio_mode, audio_ai, progress: Some(p2.clone()), log: Some(&log), ..Default::default() };
             // 채보 중 패닉이 나도 창이 '읽는 중'에 멈추지 않게
             let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| load_song(&path2, &opts)))
                 .unwrap_or_else(|_| Err(ConvError::Msg("읽는 중 내부 오류가 났습니다. 이 파일을 피드백으로 보내 주시면 고칠게요".into())));
@@ -2986,6 +2990,15 @@ impl App {
                 })
                 .response
                 .on_hover_text("음원(mp3·m4a·wav 등)을 열 때 채보 방식. 피아노 곡: 피아노 전용 모델로 정확하게(1분에 20초쯤). 일반: 어떤 악기든 빠르게, 덜 정확");
+            if am == crate::audio::AudioMode::Song {
+                let mut ai = self.audio_ai;
+                if ui.checkbox(&mut ai, "AI 다듬기").on_hover_text("멜로디 라인 유지로 채보한 뒤 Claude(남븝 서버 중계)로 편곡을 한 번 더 다듬습니다. 시간이 더 걸리고 결과가 조금씩 다를 수 있어요").changed() {
+                    self.audio_ai = ai;
+                    let mut cfg = config::load();
+                    cfg.insert("audio_ai".into(), json!(ai));
+                    config::save(&cfg);
+                }
+            }
             if am != self.audio_mode {
                 self.audio_mode = am;
                 let mut cfg = config::load();

@@ -1053,7 +1053,8 @@ pub fn transcribe_parts(path: &str, mode: AudioMode, prog: Option<&Arc<Progress>
     }
 }
 
-pub fn transcribe_to_smf(path: &str, mode: AudioMode, prog: Option<&Arc<Progress>>, log: Log) -> Result<Vec<u8>, String> {
+/// ai_refine: 노래·밴드(멜로디 라인 유지)에서 정리 뒤 Claude(서버 중계)로 한 번 더 다듬기 (선택, 기본 끔)
+pub fn transcribe_to_smf(path: &str, mode: AudioMode, ai_refine: bool, prog: Option<&Arc<Progress>>, log: Log) -> Result<Vec<u8>, String> {
     let (mut parts, drum_onsets) = transcribe_parts(path, mode, prog, log)?;
     let n: usize = parts.iter().map(|p| p.notes.len()).sum();
     if n == 0 {
@@ -1097,6 +1098,22 @@ pub fn transcribe_to_smf(path: &str, mode: AudioMode, prog: Option<&Arc<Progress
         if let Some(l) = log {
             let changes = chords.windows(2).filter(|w| w[0] != w[1]).count();
             l(&format!("코드 찾아 정리함 (코드 바뀜 {}번)", changes));
+        }
+        if ai_refine && mode == AudioMode::Song {
+            if let Some(l) = log {
+                l("AI로 편곡 다듬는 중");
+            }
+            let (system, user) = crate::audio_arrange::ai_prompt(&parts, 60.0 / bpm, bpm, &chords);
+            let params = serde_json::json!({"system": system, "messages": [{"role": "user", "content": user}], "max_tokens": 16000});
+            let res = crate::ai::ask_relay(&params, crate::VERSION, &crate::ai::relay_url())
+                .map_err(|e| e.0)
+                .and_then(|ans| crate::audio_arrange::ai_apply(&ans, 60.0 / bpm, &mut parts));
+            if let Some(l) = log {
+                match res {
+                    Ok(()) => l("AI 다듬기 반영함"),
+                    Err(e) => l(&format!("AI 다듬기는 건너뜀: {}", e)),
+                }
+            }
         }
     }
     let smf = parts_to_smf(&parts, bpm);

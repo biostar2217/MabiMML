@@ -39,6 +39,7 @@ MIDI / MusicXML / 악보 PDF 파일을 PC판 마비노기 MML(MML@멜로디,화�
   --sustain all|bass|off     페달 처리
   --audiveris 경로           Audiveris 실행 파일 경로 (지정하면 기억)
   --audio-mode piano|song|song-inst|general  음원(mp3·m4a·wav) 채보 방식: 피아노 곡 / 노래·밴드(멜로디 라인 유지) / 노래·밴드(원곡 악기 유지, 악기별 합주) / 일반
+  --audio-ai                 노래·밴드(멜로디 라인 유지) 채보 뒤 AI(Claude, 서버 중계)로 편곡 다듬기
   --re-ocr                   PDF/이미지를 다시 인식
   --list                     트랙 목록만 보여주고 끝냄
   -r, --rank 랭크            작곡 랭크 (기본 1)
@@ -97,6 +98,7 @@ struct Args {
     re_ocr: bool,
     audio_mode: crate::audio::AudioMode,
     grid_set: bool,
+    audio_ai: bool,
     volume_set: bool,
     list: bool,
     rank: String,
@@ -207,6 +209,7 @@ fn parse(argv: &[String]) -> Result<Option<Args>, String> {
             "--sustain" => a.sustain = choice(val(&mut i)?, &["all", "bass", "off"], "--sustain")?,
             "--audiveris" => a.audiveris = Some(val(&mut i)?),
             "--re-ocr" => a.re_ocr = true,
+            "--audio-ai" => a.audio_ai = true,
             "--audio-mode" => a.audio_mode = crate::audio::AudioMode::from_key(&choice(val(&mut i)?, &["piano", "general", "song", "song-inst"], "--audio-mode")?),
             "--list" => a.list = true,
             "-r" | "--rank" => a.rank = val(&mut i)?,
@@ -308,6 +311,7 @@ pub fn main(argv: &[String]) -> i32 {
             expression: !a.no_expression,
             re_ocr: a.re_ocr,
             audio_mode: a.audio_mode,
+            audio_ai: a.audio_ai,
             ..Default::default()
         };
         match load_song(a.input.as_ref().unwrap(), &lo) {
