@@ -397,6 +397,8 @@ pub struct App {
     audio_mode: crate::audio::AudioMode,
     /// 음원 채보 뒤 AI 다듬기 (설정 audio_ai, 기본 끔)
     audio_ai: bool,
+    /// 고품질 채보 서버 주소 (설정 ss2_server_url, 비어 있으면 끔)
+    ss2_url: String,
     default_saved: Saved,
     update_on_start: bool,
     song: Option<Song>,
@@ -546,6 +548,7 @@ impl App {
             other: Other::default(),
             audio_mode: crate::audio::AudioMode::from_key(config::load().get("audio_mode").and_then(|v| v.as_str()).unwrap_or("piano")),
             audio_ai: config::load().get("audio_ai").and_then(|v| v.as_bool()).unwrap_or(false),
+            ss2_url: config::load().get(crate::audio_server::CFG_SERVER).and_then(|v| v.as_str()).unwrap_or("").to_string(),
             update_on_start: updater::auto_check_enabled(&config::load()),
             song: None,
             path: String::new(),
@@ -2989,7 +2992,7 @@ impl App {
                     }
                 })
                 .response
-                .on_hover_text("음원(mp3·m4a·wav 등)을 열 때 채보 방식. 피아노 곡: 피아노 전용 모델로 정확하게(1분에 20초쯤). 일반: 어떤 악기든 빠르게, 덜 정확");
+                .on_hover_text("음원(mp3·m4a·wav 등)·유튜브 링크의 채보 방식. 피아노 곡: 피아노 전용 모델. 노래·밴드: 소리를 나눠 멜로디·화음·베이스(또는 원곡 악기별 합주). 고품질(서버): 채보 서버가 멜로디·코드 악보를 만들어 줌 — 설정에 서버 주소 필요, 대기 순번이 있을 수 있음. 일반: 어떤 악기든 빠르게");
             if am == crate::audio::AudioMode::Song {
                 let mut ai = self.audio_ai;
                 if ui.checkbox(&mut ai, "AI 다듬기").on_hover_text("멜로디 라인 유지로 채보한 뒤 Claude(남븝 서버 중계)로 편곡을 한 번 더 다듬습니다. 시간이 더 걸리고 결과가 조금씩 다를 수 있어요").changed() {
@@ -3037,6 +3040,15 @@ impl App {
                         self.pick_audiveris();
                         ui.close_menu();
                     }
+                    ui.horizontal(|ui| {
+                        ui.label("고품질 채보 서버 주소");
+                        let r = ui.add(egui::TextEdit::singleline(&mut self.ss2_url).desired_width(220.0).hint_text("http://주소:포트 (비우면 끔)"));
+                        if r.lost_focus() {
+                            let mut cfg = config::load();
+                            cfg.insert(crate::audio_server::CFG_SERVER.into(), json!(self.ss2_url.trim()));
+                            config::save(&cfg);
+                        }
+                    });
                     if ui.button("음원 채보 모델 출처·라이선스").clicked() {
                         self.info("음원 채보 모델 출처·라이선스", crate::audio::MODEL_CREDITS);
                         ui.close_menu();
@@ -3968,7 +3980,7 @@ impl App {
                 self.saved.ensemble_by = ENSEMBLE_BY[1].into();
                 self.saved.drums = true;
             }
-            crate::audio::AudioMode::Song => self.saved.ensemble = false,
+            crate::audio::AudioMode::Song | crate::audio::AudioMode::Server => self.saved.ensemble = false,
             _ => {}
         }
     }

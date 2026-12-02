@@ -31,16 +31,19 @@ pub enum AudioMode {
     Song,
     /// 노래·밴드 곡, 원곡 악기 유지: 보컬·기타·피아노·나머지·베이스·드럼을 트랙으로 (악기별 합주)
     SongInst,
+    /// 고품질(서버): 채보 서버의 SheetSage2 로 멜로디·코드 리드시트 (설정에 서버 주소가 있어야)
+    Server,
 }
 
 impl AudioMode {
-    pub const ALL: [AudioMode; 4] = [AudioMode::Piano, AudioMode::Song, AudioMode::SongInst, AudioMode::General];
+    pub const ALL: [AudioMode; 5] = [AudioMode::Piano, AudioMode::Song, AudioMode::SongInst, AudioMode::Server, AudioMode::General];
     pub fn label(self) -> &'static str {
         match self {
             AudioMode::Piano => "피아노 곡 (정확)",
             AudioMode::General => "일반 (빠름)",
             AudioMode::Song => "노래·밴드: 멜로디 라인 유지",
             AudioMode::SongInst => "노래·밴드: 원곡 악기 유지",
+            AudioMode::Server => "고품질 (서버)",
         }
     }
     pub fn key(self) -> &'static str {
@@ -49,6 +52,7 @@ impl AudioMode {
             AudioMode::General => "general",
             AudioMode::Song => "song",
             AudioMode::SongInst => "song-inst",
+            AudioMode::Server => "server",
         }
     }
     pub fn from_key(s: &str) -> AudioMode {
@@ -56,6 +60,7 @@ impl AudioMode {
             "general" => AudioMode::General,
             "song" => AudioMode::Song,
             "song-inst" => AudioMode::SongInst,
+            "server" => AudioMode::Server,
             _ => AudioMode::Piano,
         }
     }
@@ -112,7 +117,8 @@ pub const MODEL_CREDITS: &str = "음원 채보 기능은 아래 모델·도구�
 • 노래 음높이: CREPE tiny (Kim 외, 2018), torchcrepe 가중치, MIT. ONNX로 변환함.\n\
 • 박·마디: Beat This! 소형 (CPJKU, ISMIR 2024), MIT. ONNX: beat-this-rs (MIT).\n\
 • 실행기: Microsoft ONNX Runtime 1.24 (MIT), Visual C++ 재배포 런타임.\n\
-• 유튜브 받기: yt-dlp (Unlicense), 처음 쓸 때 공식 GitHub에서 받음.\n\n\
+• 유튜브 받기: yt-dlp (Unlicense), 처음 쓸 때 공식 GitHub에서 받음.\n\
+• 고품질(서버): SheetSage2 (m-a-p, CC BY-NC 4.0) + MERT-v2 (CC BY-NC 4.0), 채보 서버에서 실행. 보낸 음원과 결과는 전달 뒤 서버에서 지움.\n\n\
 이 앱은 무료·비상업 프로그램입니다. 각 모델의 저작권은 원 저작자에게 있습니다.";
 /// 모델·실행기를 받는 곳 (MabiMML GitHub 의 시험판 릴리스, 앱 업데이트 확인에는 안 걸림)
 pub const MODELS_URL: &str = "https://github.com/biostar2217/MabiMML/releases/download/audio-models-v1/";
@@ -141,6 +147,7 @@ fn need_files(mode: AudioMode) -> Vec<&'static str> {
         AudioMode::General => v.push("basic_pitch.onnx"),
         AudioMode::Song => v.extend(["scnet.int8.onnx", "basic_pitch.onnx", "crepe_tiny.onnx"]),
         AudioMode::SongInst => v.extend(["htdemucs_6s_core.onnx", "basic_pitch.onnx", "crepe_tiny.onnx"]),
+        AudioMode::Server => return vec![],
     }
     v
 }
@@ -210,12 +217,16 @@ pub fn ensure_files(mode: AudioMode, prog: Option<&Arc<Progress>>, log: Log) -> 
 }
 
 pub fn missing_files(mode: AudioMode) -> Vec<&'static str> {
+    if mode == AudioMode::Server {
+        return vec![];
+    }
     let mut need = vec!["onnxruntime.dll"];
     need.push(match mode {
         AudioMode::Piano => "piano.onnx",
         AudioMode::General => "basic_pitch.onnx",
         AudioMode::Song => "scnet.int8.onnx",
         AudioMode::SongInst => "htdemucs_6s_core.onnx",
+        AudioMode::Server => unreachable!(),
     });
     if matches!(mode, AudioMode::Song | AudioMode::SongInst) {
         need.push("basic_pitch.onnx");
@@ -1049,6 +1060,7 @@ pub fn transcribe_parts(path: &str, mode: AudioMode, prog: Option<&Arc<Progress>
             AudioMode::General => 0.03,
             AudioMode::Song => 1.0,
             AudioMode::SongInst => 0.7,
+            AudioMode::Server => 1.0,
         };
         p.stage(0, Some((secs * per_sec).max(1.0)), "");
     }
@@ -1079,6 +1091,7 @@ pub fn transcribe_parts(path: &str, mode: AudioMode, prog: Option<&Arc<Progress>
         }
         AudioMode::Song => song_parts(lr, sr, false, prog, log),
         AudioMode::SongInst => song_parts(lr, sr, true, prog, log),
+        AudioMode::Server => Err("고품질(서버) 방식은 서버에서 채보합니다".to_string()),
     }?;
     Ok((parts, drums, beats, chroma))
 }

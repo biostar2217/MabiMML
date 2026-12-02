@@ -5,6 +5,7 @@ pub mod arrange;
 pub mod audio;
 pub mod audio_arrange;
 pub mod audio_sep;
+pub mod audio_server;
 pub mod audio_yt;
 pub mod bundle;
 pub mod cli;
@@ -30,5 +31,5 @@ pub mod sheet;
 pub mod theme;
 pub mod zipread;
 
-pub const VERSION: &str = "3.1.1";
+pub const VERSION: &str = "3.2.0-beta.1";
 pub const AUTHOR: &str = "LT 남븝";

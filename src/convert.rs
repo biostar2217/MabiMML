@@ -187,6 +187,17 @@ fn read_xml_files(files: &[String]) -> Res<Song> {
 }
 
 pub fn load_song(path: &str, o: &LoadOpts) -> Res<Song> {
+    // 고품질(서버): 링크·음원을 채보 서버로 (링크는 서버가 받음)
+    if o.audio_mode == crate::audio::AudioMode::Server && (crate::audio_yt::is_link(path) || crate::audio::is_audio_ext(&omr::ext_of(path))) {
+        let smf = crate::audio_server::transcribe(path, o.progress.as_ref(), o.log).map_err(|e| {
+            if o.progress.as_ref().is_some_and(|p| p.is_cancelled()) { ConvError::Cancelled } else { ConvError::Msg(e) }
+        })?;
+        let mut song = crate::midi_io::read_midi_bytes(&smf, o.pedal, o.expression)?;
+        if song.title.is_empty() && !crate::audio_yt::is_link(path) {
+            song.title = Path::new(path).file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+        }
+        return Ok(song);
+    }
     if crate::audio_yt::is_link(path) {
         let f = crate::audio_yt::download(path, o.progress.as_ref(), o.log).map_err(|e| {
             if o.progress.as_ref().is_some_and(|p| p.is_cancelled()) { ConvError::Cancelled } else { ConvError::Msg(e) }
