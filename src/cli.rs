@@ -96,6 +96,8 @@ struct Args {
     audiveris: Option<String>,
     re_ocr: bool,
     audio_mode: crate::audio::AudioMode,
+    grid_set: bool,
+    volume_set: bool,
     list: bool,
     rank: String,
     with_song: bool,
@@ -221,12 +223,16 @@ fn parse(argv: &[String]) -> Result<Option<Args>, String> {
                     return Err("--grid 는 8, 16, 32, 64 중 하나".into());
                 }
                 a.grid = g;
+                a.grid_set = true;
             }
             "--auto-detail" => a.auto_detail = true,
             "--no-pedal" => a.no_pedal = true,
             "--no-expression" => a.no_expression = true,
             "--triplet" => a.triplet = choice(val(&mut i)?, &["auto", "off", "on"], "--triplet")?,
-            "--volume" => a.volume = val(&mut i)?,
+            "--volume" => {
+                a.volume = val(&mut i)?;
+                a.volume_set = true;
+            }
             "--volume-step" => a.volume_step = int(val(&mut i)?, "--volume-step")?,
             "--fit" => a.fit = choice(val(&mut i)?, &["split", "truncate", "none"], "--fit")?,
             "-t" | "--transpose" => a.transpose = int(val(&mut i)?, "--transpose")?,
@@ -262,6 +268,16 @@ pub fn main(argv: &[String]) -> i32 {
     if a.input.is_none() && a.mobile_text.is_none() {
         eprintln!("mabimml: 오류: 변환할 파일이나 --mobile-text 를 지정하세요");
         return 2;
+    }
+    // 음원에서 채보한 곡은 세기가 들쭉날쭉하고 박이 맞춰져 있으니 32분음표 격자·볼륨 고정이 기본
+    let mut a = a;
+    if a.input.as_deref().is_some_and(|p| crate::audio::is_audio_ext(&crate::omr::ext_of(p))) {
+        if !a.grid_set {
+            a.grid = 32;
+        }
+        if !a.volume_set {
+            a.volume = "none".into();
+        }
     }
     let pv: Vec<i64> = a.part_volume.split(',').map(|x| x.trim().parse::<i64>().map(|v| v.clamp(-7, 7))).collect::<Result<_, _>>().unwrap_or_default();
     if pv.len() != 3 {

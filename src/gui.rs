@@ -784,6 +784,12 @@ impl App {
         }
         self.other.transpose = 0;
         self.new_song_reset(path);
+        if crate::audio::is_audio_ext(&crate::omr::ext_of(path)) {
+            // 음원 채보 곡: 박을 맞춰 두므로 32분음표 격자(균형)·볼륨 기록 안 함이 알맞음
+            self.other.quality = QUALITY_PRESETS[1].0.into();
+            self.quality_chosen();
+            self.other.volume = VOLUME_LABELS[2].0.into();
+        }
         self.file_label = format!("{} 읽는 중…", base_name(path));
         self.status.clear();
         let re_ocr = self.other.re_ocr;

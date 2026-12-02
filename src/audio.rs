@@ -786,7 +786,6 @@ pub fn bp_notes(o: &BpOut, p: &BpParams) -> Vec<ANote> {
 // ---------------------------------------------------------------- MIDI 만들기
 
 const PPQ: u32 = 480;
-const BPM: f64 = 120.0;
 
 fn vlq(mut v: u32, out: &mut Vec<u8>) {
     let mut buf = [0u8; 5];
@@ -818,14 +817,14 @@ fn track_chunk(events: &mut Vec<(u32, u8, Vec<u8>)>) -> Vec<u8> {
 }
 
 /// 트랙들을 SMF 1형식 바이트로 (템포 120 고정, 1초 = 960틱)
-pub fn parts_to_smf(parts: &[Part]) -> Vec<u8> {
-    let tick = |s: f64| -> u32 { (s.max(0.0) * BPM / 60.0 * PPQ as f64).round() as u32 };
+pub fn parts_to_smf(parts: &[Part], bpm: f64) -> Vec<u8> {
+    let tick = |s: f64| -> u32 { (s.max(0.0) * bpm / 60.0 * PPQ as f64).round() as u32 };
     let mut out = b"MThd".to_vec();
     out.extend_from_slice(&6u32.to_be_bytes());
     out.extend_from_slice(&1u16.to_be_bytes());
     out.extend_from_slice(&((parts.len() + 1) as u16).to_be_bytes());
     out.extend_from_slice(&(PPQ as u16).to_be_bytes());
-    let us = (60_000_000.0 / BPM) as u32;
+    let us = (60_000_000.0 / bpm) as u32;
     let mut t0 = vec![
         (0u32, 0u8, vec![0xFF, 0x51, 0x03, (us >> 16) as u8, (us >> 8) as u8, us as u8]),
         (0u32, 0u8, vec![0xFF, 0x58, 0x04, 4, 2, 24, 8]),
@@ -857,8 +856,8 @@ pub fn parts_to_smf(parts: &[Part]) -> Vec<u8> {
 
 // ---------------------------------------------------------------- 전체
 
-/// 음원 파일 → 채보한 트랙들
-pub fn transcribe_parts(path: &str, mode: AudioMode, prog: Option<&Arc<Progress>>, log: Log) -> Result<Vec<Part>, String> {
+/// 음원 파일 → 채보한 트랙들과 (노래 곡이면) 드럼 타격 시점 (초, 세기)
+pub fn transcribe_parts(path: &str, mode: AudioMode, prog: Option<&Arc<Progress>>, log: Log) -> Result<(Vec<Part>, Vec<(f64, f64)>), String> {
     let miss = missing_files(mode);
     if !miss.is_empty() {
         return Err(format!(
@@ -890,20 +889,20 @@ pub fn transcribe_parts(path: &str, mode: AudioMode, prog: Option<&Arc<Progress>
             let a = resample(&pcm, sr, PT_SR);
             let out = piano_infer(&a, prog)?;
             let (notes, pedals) = piano_notes(&out);
-            Ok(vec![Part { name: "Piano".into(), program: 0, notes, pedals }])
+            Ok((vec![Part { name: "Piano".into(), program: 0, notes, pedals }], vec![]))
         }
         AudioMode::General => {
             let a = resample(&pcm, sr, BP_SR);
             let out = bp_infer(&a, prog)?;
             let notes = bp_notes(&out, &BpParams::default());
-            Ok(vec![Part { name: "Audio".into(), program: 0, notes, pedals: vec![] }])
+            Ok((vec![Part { name: "Audio".into(), program: 0, notes, pedals: vec![] }], vec![]))
         }
         AudioMode::Song => song_parts(&lr, sr, prog, log),
     }
 }
 
 pub fn transcribe_to_smf(path: &str, mode: AudioMode, prog: Option<&Arc<Progress>>, log: Log) -> Result<Vec<u8>, String> {
-    let parts = transcribe_parts(path, mode, prog, log)?;
+    let (mut parts, drum_onsets) = transcribe_parts(path, mode, prog, log)?;
     let n: usize = parts.iter().map(|p| p.notes.len()).sum();
     if n == 0 {
         return Err("음을 하나도 찾지 못했습니다. 다른 채보 방식을 골라 보세요".into());
@@ -911,7 +910,32 @@ pub fn transcribe_to_smf(path: &str, mode: AudioMode, prog: Option<&Arc<Progress
     if let Some(l) = log {
         l(&format!("음 {}개 찾음", n));
     }
-    let smf = parts_to_smf(&parts);
+    // 빠르기 찾기: 노래 곡은 드럼, 나머지는 음 시작점
+    let onsets = if drum_onsets.len() >= 16 { drum_onsets } else { note_onsets(&parts) };
+    let bpm = match fit_tempo(&onsets) {
+        Some((bpm, phase, score)) => {
+            let bpm_r = bpm.round().clamp(40.0, 240.0);
+            let p4 = 60.0 / bpm;
+            let shift = p4 - phase; // 첫 박 앞에 여유를 두고 박을 박 자리에
+            let scale = bpm / bpm_r;
+            for p in parts.iter_mut() {
+                for n in p.notes.iter_mut() {
+                    n.start = (n.start + shift) * scale;
+                    n.end = (n.end + shift) * scale;
+                }
+                for pd in p.pedals.iter_mut() {
+                    pd.0 = (pd.0 + shift) * scale;
+                    pd.1 = (pd.1 + shift) * scale;
+                }
+            }
+            if let Some(l) = log {
+                l(&format!("빠르기 {} 로 맞춤 (맞음 정도 {:.2})", bpm_r, score));
+            }
+            bpm_r
+        }
+        None => 120.0,
+    };
+    let smf = parts_to_smf(&parts, bpm);
     // 시험용: 채보한 MIDI 그대로 저장
     if let Some(p) = std::env::var_os("MABIMML_AUDIO_DUMP") {
         let _ = std::fs::write(p, &smf);
@@ -946,7 +970,7 @@ pub fn skyline(mut notes: Vec<ANote>, top: bool) -> Vec<ANote> {
     out.into_iter().filter(|n| n.end - n.start >= 0.08).collect()
 }
 
-fn song_parts(lr: &[Vec<f32>; 2], sr: u32, prog: Option<&Arc<Progress>>, log: Log) -> Result<Vec<Part>, String> {
+fn song_parts(lr: &[Vec<f32>; 2], sr: u32, prog: Option<&Arc<Progress>>, log: Log) -> Result<(Vec<Part>, Vec<(f64, f64)>), String> {
     let say = |m: &str| {
         if let Some(l) = log {
             l(m);
@@ -986,7 +1010,134 @@ fn song_parts(lr: &[Vec<f32>; 2], sr: u32, prog: Option<&Arc<Progress>>, log: Lo
         say(&format!("{}: 음 {}개", name, notes.len()));
         parts.push(Part { name: name.to_string(), program: *program, notes, pedals: vec![] });
     }
-    Ok(parts)
+    let dm: Vec<f32> = stems[0][0].iter().zip(stems[0][1].iter()).map(|(a, b)| (a + b) * 0.5).collect();
+    let drums = drum_onsets(&resample(&dm, crate::audio_sep::SR, 22050), 22050);
+    Ok((parts, drums))
+}
+
+// ---------------------------------------------------------------- 빠르기 찾기
+
+/// 소리의 타격 시점 (스펙트럼 증가량 극대값) → (초, 세기 0~1)
+pub fn drum_onsets(x: &[f32], sr: u32) -> Vec<(f64, f64)> {
+    const N: usize = 2048;
+    const H: usize = 256;
+    if x.len() < N * 4 {
+        return vec![];
+    }
+    let mut planner = realfft::RealFftPlanner::<f32>::new();
+    let fft = planner.plan_fft_forward(N);
+    let win: Vec<f32> = (0..N).map(|i| 0.5 - 0.5 * (2.0 * std::f32::consts::PI * i as f32 / N as f32).cos()).collect();
+    let mut buf = fft.make_input_vec();
+    let mut spec = fft.make_output_vec();
+    let frames = (x.len() - N) / H + 1;
+    let mut prev: Vec<f32> = vec![0.0; N / 2 + 1];
+    let mut env = vec![0f32; frames];
+    for f in 0..frames {
+        for k in 0..N {
+            buf[k] = x[f * H + k] * win[k];
+        }
+        fft.process(&mut buf, &mut spec).unwrap();
+        let mut flux = 0f32;
+        for (k, c) in spec.iter().enumerate() {
+            let m = (1.0 + 100.0 * c.norm()).ln();
+            if f > 0 {
+                flux += (m - prev[k]).max(0.0);
+            }
+            prev[k] = m;
+        }
+        env[f] = flux;
+    }
+    let mut sorted = env.clone();
+    sorted.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    let delta = sorted[sorted.len() * 6 / 10] * 0.5;
+    let emax = sorted.last().copied().unwrap_or(1.0).max(1e-9);
+    let mut out = Vec::new();
+    let mut last: isize = -100;
+    for i in 3..frames.saturating_sub(10) {
+        let v = env[i];
+        let lo = i.saturating_sub(3);
+        if (lo..=i + 3).any(|j| env[j] > v) {
+            continue;
+        }
+        let a0 = i.saturating_sub(10);
+        let avg = env[a0..=i + 10].iter().sum::<f32>() / (i + 10 - a0 + 1) as f32;
+        if v < avg + delta || (i as isize - last) <= 4 {
+            continue;
+        }
+        last = i as isize;
+        out.push((i as f64 * H as f64 / sr as f64, (v / emax) as f64));
+    }
+    out
+}
+
+/// 음 시작점 (20ms 안의 여러 음은 하나로) → (초, 세기)
+pub fn note_onsets(parts: &[Part]) -> Vec<(f64, f64)> {
+    let mut v: Vec<(f64, f64)> = parts.iter().flat_map(|p| p.notes.iter().map(|n| (n.start, n.vel as f64 / 127.0))).collect();
+    v.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap());
+    let mut out: Vec<(f64, f64)> = Vec::new();
+    for x in v {
+        if out.last().is_some_and(|l| x.0 - l.0 <= 0.02) {
+            continue;
+        }
+        out.push(x);
+    }
+    out
+}
+
+/// 타격 시점이 16·8·4분음표 격자에 가장 잘 맞는 빠르기 (70~190) → (BPM, 첫 박 위치 초, 맞음 정도)
+pub fn fit_tempo(on: &[(f64, f64)]) -> Option<(f64, f64, f64)> {
+    if on.len() < 16 {
+        return None;
+    }
+    let wsum: f64 = on.iter().map(|o| o.1).sum();
+    if wsum <= 0.0 {
+        return None;
+    }
+    let tau = 2.0 * std::f64::consts::PI;
+    let z = |period: f64| -> (f64, f64) {
+        let (mut re, mut im) = (0.0, 0.0);
+        for &(t, w) in on {
+            let a = tau * t / period;
+            re += w * a.cos();
+            im += w * a.sin();
+        }
+        (re / wsum, im / wsum)
+    };
+    let score = |bpm: f64| -> (f64, f64, f64) {
+        let p = 60.0 / bpm;
+        let z4 = z(p);
+        let z8 = z(p / 2.0);
+        let z16 = z(p / 4.0);
+        let m = |c: (f64, f64)| (c.0 * c.0 + c.1 * c.1).sqrt();
+        (m(z16) + 0.7 * m(z8) + 0.5 * m(z4), z4.0, z4.1)
+    };
+    // 거칠게 훑고 가장 좋은 곳 주변을 촘촘히
+    let mut best = (0.0, 120.0);
+    let mut b = 70.0;
+    while b <= 190.0 {
+        let s = score(b).0;
+        if s > best.0 {
+            best = (s, b);
+        }
+        b += 0.1;
+    }
+    let mut b = best.1 - 0.1;
+    while b <= best.1 + 0.1 {
+        let s = score(b).0;
+        if s > best.0 {
+            best = (s, b);
+        }
+        b += 0.005;
+    }
+    let mut bpm = best.1;
+    // 두 배로 잡히기 쉬우니, 절반 빠르기도 거의 같게 맞으면 절반으로
+    if bpm / 2.0 >= 70.0 && score(bpm / 2.0).0 >= 0.9 * best.0 {
+        bpm /= 2.0;
+    }
+    let (s, re, im) = score(bpm);
+    let p4 = 60.0 / bpm;
+    let phase = (im.atan2(re) / tau * p4).rem_euclid(p4);
+    Some((bpm, phase, s))
 }
 #[cfg(test)]
 mod tests {
@@ -1015,7 +1166,7 @@ mod tests {
             notes: vec![ANote { start: 0.5, end: 1.0, pitch: 60, vel: 80 }, ANote { start: 1.0, end: 2.0, pitch: 64, vel: 70 }],
             pedals: vec![],
         };
-        let smf = parts_to_smf(&[p]);
+        let smf = parts_to_smf(&[p], 120.0);
         let song = crate::midi_io::read_midi_bytes(&smf, false, false).unwrap();
         let n: usize = song.tracks.iter().map(|t| t.notes.len()).sum();
         assert_eq!(n, 2);
