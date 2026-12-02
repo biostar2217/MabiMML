@@ -176,7 +176,7 @@ fn nearest_in_range(pc: u8, prev: i32, lo: i32, hi: i32) -> u8 {
 }
 
 /// 화음 줄: 코드마다 3음(멜로디와 같은 음이면 5음)을 한 음씩, 코드가 바뀌거나 한 마디(4박)가 지나면 다시 친다
-pub fn harmony_line(chords: &[Chord], beat: f64, melody: &[ANote]) -> Vec<ANote> {
+pub fn harmony_line(chords: &[Chord], beat: f64, melody: &[ANote], beats_per_bar: usize) -> Vec<ANote> {
     let mut out = Vec::new();
     let mut prev = 62i32;
     let mut b = 0;
@@ -186,7 +186,8 @@ pub fn harmony_line(chords: &[Chord], beat: f64, melody: &[ANote]) -> Vec<ANote>
             continue;
         };
         let mut e = b + 1;
-        while e < chords.len() && chords[e] == chords[b] && e - b < 8 {
+        // 같은 코드는 두 마디까지 끌고, 마디 첫 박에서 다시 침
+        while e < chords.len() && chords[e] == chords[b] && e - b < 2 * beats_per_bar && (e % beats_per_bar != 0 || e - b < beats_per_bar) {
             e += 1;
         }
         let t = pcs(c);
@@ -243,7 +244,7 @@ pub fn bass_line(bass: &[ANote], chords: &[Chord], beat: f64) -> Vec<ANote> {
 
 /// 노래·밴드 곡 정리. melody_mode=true 면 [멜로디, 화음, 베이스] 세 줄로 다시 쓰고,
 /// false(원곡 악기 유지)면 악기 줄은 두고 짧은 음·튀는 음만 정리
-pub fn arrange(parts: &mut Vec<Part>, beat: f64, melody_mode: bool) -> Vec<Chord> {
+pub fn arrange(parts: &mut Vec<Part>, beat: f64, melody_mode: bool, beats_per_bar: usize) -> Vec<Chord> {
     let end = parts.iter().flat_map(|p| p.notes.iter().map(|n| n.end)).fold(0.0, f64::max);
     let n_beats = (end / beat).ceil() as usize + 1;
     let chords = detect_chords(parts, beat, n_beats, 0.2);
@@ -255,7 +256,7 @@ pub fn arrange(parts: &mut Vec<Part>, beat: f64, melody_mode: bool) -> Vec<Chord
         out.push(Part { notes: melody.clone(), ..p.clone() });
     }
     if melody_mode {
-        out.push(Part { name: "Harmony".into(), program: 0, notes: harmony_line(&chords, beat, &melody), pedals: vec![], drum: false });
+        out.push(Part { name: "Harmony".into(), program: 0, notes: harmony_line(&chords, beat, &melody, beats_per_bar), pedals: vec![], drum: false });
         if let Some(b) = parts.iter().find(|p| p.name.starts_with("Bass")) {
             out.push(Part { notes: bass_line(&b.notes, &chords, beat), ..b.clone() });
         }

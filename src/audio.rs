@@ -107,7 +107,9 @@ fn find_file(name: &str) -> Option<PathBuf> {
 pub const MODELS_URL: &str = "https://github.com/biostar2217/MabiMML/releases/download/audio-models-v1/";
 
 /// (파일 이름, 바이트 수)
-const MODEL_SIZES: [(&str, u64); 10] = [
+const MODEL_SIZES: [(&str, u64); 12] = [
+    ("mel_spectrogram.onnx", 270_742),
+    ("beat_this_small.onnx", 10_555_592),
     ("onnxruntime.dll", 23_850_016),
     ("msvcp140.dll", 553_552),
     ("msvcp140_1.dll", 35_488),
@@ -121,7 +123,7 @@ const MODEL_SIZES: [(&str, u64); 10] = [
 ];
 
 fn need_files(mode: AudioMode) -> Vec<&'static str> {
-    let mut v = vec!["onnxruntime.dll", "msvcp140.dll", "msvcp140_1.dll", "vcruntime140.dll", "vcruntime140_1.dll"];
+    let mut v = vec!["onnxruntime.dll", "msvcp140.dll", "msvcp140_1.dll", "vcruntime140.dll", "vcruntime140_1.dll", "mel_spectrogram.onnx", "beat_this_small.onnx"];
     match mode {
         AudioMode::Piano => v.push("piano.onnx"),
         AudioMode::General => v.push("basic_pitch.onnx"),
@@ -963,7 +965,7 @@ fn track_chunk(events: &mut Vec<(u32, u8, Vec<u8>)>) -> Vec<u8> {
 }
 
 /// 트랙들을 SMF 1형식 바이트로 (템포 120 고정, 1초 = 960틱)
-pub fn parts_to_smf(parts: &[Part], bpm: f64) -> Vec<u8> {
+pub fn parts_to_smf(parts: &[Part], bpm: f64, beats_per_bar: usize) -> Vec<u8> {
     let tick = |s: f64| -> u32 { (s.max(0.0) * bpm / 60.0 * PPQ as f64).round() as u32 };
     let mut out = b"MThd".to_vec();
     out.extend_from_slice(&6u32.to_be_bytes());
@@ -973,7 +975,7 @@ pub fn parts_to_smf(parts: &[Part], bpm: f64) -> Vec<u8> {
     let us = (60_000_000.0 / bpm) as u32;
     let mut t0 = vec![
         (0u32, 0u8, vec![0xFF, 0x51, 0x03, (us >> 16) as u8, (us >> 8) as u8, us as u8]),
-        (0u32, 0u8, vec![0xFF, 0x58, 0x04, 4, 2, 24, 8]),
+        (0u32, 0u8, vec![0xFF, 0x58, 0x04, beats_per_bar.clamp(2, 12) as u8, 2, 24, 8]),
     ];
     out.extend(track_chunk(&mut t0));
     for (i, p) in parts.iter().enumerate() {
@@ -1003,7 +1005,7 @@ pub fn parts_to_smf(parts: &[Part], bpm: f64) -> Vec<u8> {
 // ---------------------------------------------------------------- 전체
 
 /// 음원 파일 → 채보한 트랙들과 (노래 곡이면) 드럼 타격 시점 (초, 세기)
-pub fn transcribe_parts(path: &str, mode: AudioMode, prog: Option<&Arc<Progress>>, log: Log) -> Result<(Vec<Part>, Vec<(f64, f64)>), String> {
+pub fn transcribe_parts(path: &str, mode: AudioMode, prog: Option<&Arc<Progress>>, log: Log) -> Result<(Vec<Part>, Vec<(f64, f64)>, Option<Beats>), String> {
     ensure_files(mode, prog, log)?;
     let miss = missing_files(mode);
     if !miss.is_empty() {
@@ -1035,7 +1037,19 @@ pub fn transcribe_parts(path: &str, mode: AudioMode, prog: Option<&Arc<Progress>
         };
         p.stage(0, Some((secs * per_sec).max(1.0)), "");
     }
-    match mode {
+    // 박·마디 첫 박 (Beat This! 소형, 모델이 있으면)
+    let beats = if find_file("beat_this_small.onnx").is_some() && find_file("mel_spectrogram.onnx").is_some() {
+        match beat_track(&resample(&mono(&lr), sr, 22050)) {
+            Ok(b) => Some(b),
+            Err(e) => {
+                say(&format!("박 찾기 모델은 건너뜀: {}", e));
+                None
+            }
+        }
+    } else {
+        None
+    };
+    let (parts, drums) = match mode {
         AudioMode::Piano => {
             let a = resample(&mono(&lr), sr, PT_SR);
             let out = piano_infer(&a, prog)?;
@@ -1050,12 +1064,13 @@ pub fn transcribe_parts(path: &str, mode: AudioMode, prog: Option<&Arc<Progress>
         }
         AudioMode::Song => song_parts(lr, sr, false, prog, log),
         AudioMode::SongInst => song_parts(lr, sr, true, prog, log),
-    }
+    }?;
+    Ok((parts, drums, beats))
 }
 
 /// ai_refine: 노래·밴드(멜로디 라인 유지)에서 정리 뒤 Claude(서버 중계)로 한 번 더 다듬기 (선택, 기본 끔)
 pub fn transcribe_to_smf(path: &str, mode: AudioMode, ai_refine: bool, prog: Option<&Arc<Progress>>, log: Log) -> Result<Vec<u8>, String> {
-    let (mut parts, drum_onsets) = transcribe_parts(path, mode, prog, log)?;
+    let (mut parts, drum_onsets, beats) = transcribe_parts(path, mode, prog, log)?;
     let n: usize = parts.iter().map(|p| p.notes.len()).sum();
     if n == 0 {
         return Err("음을 하나도 찾지 못했습니다. 다른 채보 방식을 골라 보세요".into());
@@ -1065,15 +1080,26 @@ pub fn transcribe_to_smf(path: &str, mode: AudioMode, ai_refine: bool, prog: Opt
     }
     // 시험용: 박 맞추기 전 채보 그대로 (원래 시간)
     if let Some(p) = std::env::var_os("MABIMML_AUDIO_DUMP_RAW") {
-        let _ = std::fs::write(p, parts_to_smf(&parts, 120.0));
+        let _ = std::fs::write(p, parts_to_smf(&parts, 120.0, 4));
     }
     // 빠르기 찾기: 노래 곡은 드럼, 나머지는 음 시작점
     let onsets = if drum_onsets.len() >= 16 { drum_onsets } else { note_onsets(&parts) };
+    let mut bpb = 4usize;
     let bpm = match fit_tempo(&onsets) {
         Some((bpm, phase, score)) => {
             let bpm_r = bpm.round().clamp(40.0, 240.0);
             let p4 = 60.0 / bpm;
-            let shift = p4 - phase; // 첫 박 앞에 여유를 두고 박을 박 자리에
+            // 마디 첫 박을 알면 첫 마디가 마디선에 오게, 모르면 박만 맞춤
+            let shift = match beats.as_ref().and_then(|b| bar_phase(b, bpm, phase)) {
+                Some((first_bar, n)) => {
+                    bpb = n;
+                    if let Some(l) = log {
+                        l(&format!("마디: {}박, 첫 마디 {:.2}초", n, first_bar));
+                    }
+                    n as f64 * p4 - first_bar
+                }
+                None => p4 - phase, // 첫 박 앞에 여유를 두고 박을 박 자리에
+            };
             let scale = bpm / bpm_r;
             for p in parts.iter_mut() {
                 for n in p.notes.iter_mut() {
@@ -1094,7 +1120,7 @@ pub fn transcribe_to_smf(path: &str, mode: AudioMode, ai_refine: bool, prog: Opt
     };
     // 노래·밴드 곡: 박마다 코드를 찾아 짧고 튀는 음을 정리 (멜로디 라인 유지는 멜로디·화음·베이스 세 줄로 다시 씀)
     if matches!(mode, AudioMode::Song | AudioMode::SongInst) {
-        let chords = crate::audio_arrange::arrange(&mut parts, 60.0 / bpm, mode == AudioMode::Song);
+        let chords = crate::audio_arrange::arrange(&mut parts, 60.0 / bpm, mode == AudioMode::Song, bpb);
         if let Some(l) = log {
             let changes = chords.windows(2).filter(|w| w[0] != w[1]).count();
             l(&format!("코드 찾아 정리함 (코드 바뀜 {}번)", changes));
@@ -1116,7 +1142,7 @@ pub fn transcribe_to_smf(path: &str, mode: AudioMode, ai_refine: bool, prog: Opt
             }
         }
     }
-    let smf = parts_to_smf(&parts, bpm);
+    let smf = parts_to_smf(&parts, bpm, bpb);
     // 시험용: 채보한 MIDI 그대로 저장
     if let Some(p) = std::env::var_os("MABIMML_AUDIO_DUMP") {
         let _ = std::fs::write(p, &smf);
@@ -1406,6 +1432,127 @@ pub fn segment_melody(midi: &[f64], voiced: &[bool], hop: f64) -> Vec<ANote> {
         .map(|(a, b, p)| ANote { start: a as f64 * hop, end: b as f64 * hop, pitch: p.round().clamp(0.0, 127.0) as u8, vel: 90 })
         .collect()
 }
+// ---------------------------------------------------------------- 박·마디 (Beat This!)
+
+/// Beat This! 결과: 박과 마디 첫 박 (초)
+#[derive(Debug, Clone, Default)]
+pub struct Beats {
+    pub beats: Vec<f64>,
+    pub downbeats: Vec<f64>,
+}
+
+/// Beat This! 소형(CPJKU, MIT; ONNX 는 beat-this-rs 의 mel_spectrogram.onnx·beat_this_small.onnx)
+/// 22.05 kHz 모노 → 50fps 로그 멜 → 1500프레임 조각(가장자리 6) → 봉우리 → 마디 첫 박을 박에 붙임
+pub fn beat_track(y: &[f32]) -> Result<Beats, String> {
+    const CH: usize = 1500;
+    const B: usize = 6;
+    const ST: usize = CH - 2 * B;
+    let mut mel_s = open_session("mel_spectrogram.onnx")?;
+    let out = run(&mut mel_s, "audio_pcm", vec![1, y.len() as i64], y.to_vec(), &["mel_spectrogram"])?;
+    drop(mel_s);
+    let (shape, mel) = &out[0];
+    let t_len = shape[1] as usize;
+    if t_len < 20 {
+        return Err("소리가 너무 짧습니다".into());
+    }
+    let mut bt = open_session("beat_this_small.onnx")?;
+    let mut starts: Vec<i64> = Vec::new();
+    let mut pos = -(B as i64);
+    while pos < t_len as i64 - B as i64 {
+        starts.push(pos);
+        pos += ST as i64;
+    }
+    if t_len > ST {
+        if let Some(l) = starts.last_mut() {
+            *l = t_len as i64 - (CH as i64 - B as i64);
+        }
+    }
+    let mut beat = vec![-1000f32; t_len];
+    let mut down = vec![-1000f32; t_len];
+    for &s in starts.iter().rev() {
+        let a = s.max(0) as usize;
+        let e = ((s + CH as i64) as usize).min(t_len);
+        let pl = (-s).max(0) as usize;
+        let pr = (s + CH as i64 - t_len as i64).clamp(0, B as i64) as usize;
+        let ct = pl + (e - a) + pr;
+        let mut data = vec![0f32; ct * 128];
+        data[pl * 128..(pl + e - a) * 128].copy_from_slice(&mel[a * 128..e * 128]);
+        let o = run(&mut bt, "spectrogram", vec![1, ct as i64, 128], data, &["beat", "downbeat"])?;
+        let w = s + B as i64;
+        for i in 0..ct.saturating_sub(2 * B) {
+            let d = w + i as i64;
+            if d >= 0 && (d as usize) < t_len {
+                beat[d as usize] = o[0].1[B + i];
+                down[d as usize] = o[1].1[B + i];
+            }
+        }
+    }
+    let peaks = |x: &[f32]| -> Vec<f64> {
+        let n = x.len();
+        let mut p: Vec<usize> = Vec::new();
+        for i in 0..n {
+            if x[i] <= 0.0 {
+                continue;
+            }
+            if (i.saturating_sub(3)..(i + 4).min(n)).any(|j| x[j] > x[i]) {
+                continue;
+            }
+            p.push(i);
+        }
+        // 이웃한 봉우리는 평균 하나로
+        let mut out: Vec<f64> = Vec::new();
+        let mut cnt = 0.0;
+        let mut last = usize::MAX;
+        for q in p {
+            if last != usize::MAX && q - last <= 1 {
+                cnt += 1.0;
+                let m = out.last_mut().unwrap();
+                *m += (q as f64 - *m) / cnt;
+            } else {
+                out.push(q as f64);
+                cnt = 1.0;
+            }
+            last = q;
+        }
+        out.into_iter().map(|f| f / 50.0).collect()
+    };
+    let beats = peaks(&beat);
+    let mut downbeats: Vec<f64> = peaks(&down)
+        .into_iter()
+        .filter_map(|d| beats.iter().cloned().min_by(|a, b| (a - d).abs().total_cmp(&(b - d).abs())))
+        .collect();
+    downbeats.sort_by(|a, b| a.total_cmp(b));
+    downbeats.dedup();
+    Ok(Beats { beats, downbeats })
+}
+
+/// 마디 첫 박 위치와 마디당 박 수(3 또는 4). bpm·phase 는 fit_tempo 결과 (원래 시간)
+pub fn bar_phase(b: &Beats, bpm: f64, phase: f64) -> Option<(f64, usize)> {
+    if b.downbeats.len() < 4 || b.beats.len() < 8 {
+        return None;
+    }
+    // 마디당 박 수: 마디 첫 박 사이 박 개수의 최빈값
+    let idx: Vec<usize> = b.downbeats.iter().filter_map(|d| b.beats.iter().position(|x| (x - d).abs() < 1e-6)).collect();
+    let mut cnt = [0usize; 13];
+    for w in idx.windows(2) {
+        let d = w[1] - w[0];
+        if d < 13 {
+            cnt[d] += 1;
+        }
+    }
+    let bpb = if cnt[3] > cnt[4] { 3 } else { 4 };
+    let p4 = 60.0 / bpm;
+    // 마디 첫 박들이 fit_tempo 의 박 격자에서 몇 번째 박 자리에 많이 오는지
+    let mut votes = vec![0usize; bpb];
+    for d in &b.downbeats {
+        let k = ((d - phase) / p4).round() as i64;
+        votes[k.rem_euclid(bpb as i64) as usize] += 1;
+    }
+    let r = (0..bpb).max_by_key(|i| votes[*i]).unwrap_or(0);
+    let bar = bpb as f64 * p4;
+    let first = (phase + r as f64 * p4).rem_euclid(bar);
+    Some((first, bpb))
+}
 // ---------------------------------------------------------------- 빠르기 찾기
 
 /// 소리의 타격 시점 (스펙트럼 증가량 극대값) → (초, 세기 0~1)
@@ -1582,7 +1729,7 @@ mod tests {
             pedals: vec![],
             drum: false,
         };
-        let smf = parts_to_smf(&[p], 120.0);
+        let smf = parts_to_smf(&[p], 120.0, 4);
         let song = crate::midi_io::read_midi_bytes(&smf, false, false).unwrap();
         let n: usize = song.tracks.iter().map(|t| t.notes.len()).sum();
         assert_eq!(n, 2);
