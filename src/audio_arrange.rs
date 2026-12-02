@@ -76,6 +76,11 @@ pub fn remove_spikes(notes: &[ANote], max_len: f64) -> Vec<ANote> {
 /// 박마다 반주 음(길이·세기 가중, 베이스는 1.5배)으로 크로마를 만들고 장·단3화음 24개 중 고른다.
 /// 코드가 바뀔 때마다 벌점(change_cost)을 줘서 자주 흔들리지 않게 (비터비).
 pub fn detect_chords(parts: &[Part], beat: f64, n_beats: usize, change_cost: f64) -> Vec<Chord> {
+    detect_chords_with(parts, beat, n_beats, change_cost, &[])
+}
+
+/// audio_chroma: 원음 반주 크로마(시간은 박 맞춘 뒤). 있으면 채보 음 크로마와 반반 섞는다
+pub fn detect_chords_with(parts: &[Part], beat: f64, n_beats: usize, change_cost: f64, audio_chroma: &[(f64, [f32; 12])]) -> Vec<Chord> {
     let mut chroma = vec![[0f64; 12]; n_beats];
     for p in parts {
         if p.drum || p.name.starts_with("Vocal") {
@@ -93,6 +98,29 @@ pub fn detect_chords(parts: &[Part], beat: f64, n_beats: usize, change_cost: f64
         }
     }
     let energy: Vec<f64> = chroma.iter().map(|c| c.iter().sum()).collect();
+    if !audio_chroma.is_empty() {
+        let mut ac = vec![[0f64; 12]; n_beats];
+        for (t, c) in audio_chroma {
+            if *t < 0.0 {
+                continue;
+            }
+            let b = (*t / beat) as usize;
+            if b < n_beats {
+                for k in 0..12 {
+                    ac[b][k] += c[k] as f64;
+                }
+            }
+        }
+        for b in 0..n_beats {
+            let sa: f64 = ac[b].iter().sum();
+            let sn: f64 = chroma[b].iter().sum();
+            for k in 0..12 {
+                let a = if sa > 0.0 { ac[b][k] / sa } else { 0.0 };
+                let n = if sn > 0.0 { chroma[b][k] / sn } else { 0.0 };
+                chroma[b][k] = if sn > 0.0 && sa > 0.0 { 0.5 * a + 0.5 * n } else { a + n };
+            }
+        }
+    }
     let mut sorted: Vec<f64> = energy.iter().cloned().filter(|e| *e > 0.0).collect();
     sorted.sort_by(|a, b| a.total_cmp(b));
     let med = sorted.get(sorted.len() / 2).copied().unwrap_or(0.0);
@@ -244,10 +272,10 @@ pub fn bass_line(bass: &[ANote], chords: &[Chord], beat: f64) -> Vec<ANote> {
 
 /// 노래·밴드 곡 정리. melody_mode=true 면 [멜로디, 화음, 베이스] 세 줄로 다시 쓰고,
 /// false(원곡 악기 유지)면 악기 줄은 두고 짧은 음·튀는 음만 정리
-pub fn arrange(parts: &mut Vec<Part>, beat: f64, melody_mode: bool, beats_per_bar: usize) -> Vec<Chord> {
+pub fn arrange(parts: &mut Vec<Part>, beat: f64, melody_mode: bool, beats_per_bar: usize, audio_chroma: &[(f64, [f32; 12])]) -> Vec<Chord> {
     let end = parts.iter().flat_map(|p| p.notes.iter().map(|n| n.end)).fold(0.0, f64::max);
     let n_beats = (end / beat).ceil() as usize + 1;
-    let chords = detect_chords(parts, beat, n_beats, 0.2);
+    let chords = detect_chords_with(parts, beat, n_beats, 0.2, audio_chroma);
     let s16 = beat / 4.0;
     let mut out: Vec<Part> = Vec::new();
     let vocal = parts.iter().find(|p| p.name.starts_with("Vocal"));

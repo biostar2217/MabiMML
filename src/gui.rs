@@ -3037,6 +3037,10 @@ impl App {
                         self.pick_audiveris();
                         ui.close_menu();
                     }
+                    if ui.button("음원 채보 모델 출처·라이선스").clicked() {
+                        self.info("음원 채보 모델 출처·라이선스", crate::audio::MODEL_CREDITS);
+                        ui.close_menu();
+                    }
                     ui.separator();
                     if ui.button("모든 설정 초기화…").clicked() {
                         self.dialogs.push(Dialog::ConfirmReset);
