@@ -30,7 +30,7 @@ pub fn releases_page() -> String {
 
 fn asset_re() -> &'static Regex {
     static R: OnceLock<Regex> = OnceLock::new();
-    R.get_or_init(|| Regex::new(r"(?i)^MabiMML_v?\d+(?:\.\d+)*_PDF\.exe$").unwrap())
+    R.get_or_init(|| Regex::new(r"(?i)^MabiMML_v?\d+(?:\.\d+)*(?:-beta\.?\d+)?_PDF\.exe$").unwrap())
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -75,13 +75,25 @@ pub fn parse_version(text: &str) -> Option<Vec<u64>> {
     Some(nums)
 }
 
+/// 베타 번호: '3.2.0-beta.3' -> Some(3), 'v3.2.0 베타3' -> Some(3). 정식판이면 None.
+pub fn beta_number(text: &str) -> Option<u64> {
+    static R: OnceLock<Regex> = OnceLock::new();
+    let re = R.get_or_init(|| Regex::new(r"(?i)(?:beta|베타)[ .\-_]*(\d+)").unwrap());
+    re.captures(text).and_then(|m| m[1].parse().ok())
+}
+
+/// 같은 x.y.z 면 베타 < 정식, 베타끼리는 번호가 큰 쪽이 새것 (예전엔 숫자만 봐서 3.2.0 베타 → 3.2.0 정식을 못 받았음)
 pub fn is_newer(tag: &str, current: &str) -> bool {
     match (parse_version(tag), parse_version(current)) {
         (Some(mut a), Some(mut b)) => {
             let n = a.len().max(b.len());
             a.resize(n, 0);
             b.resize(n, 0);
-            a > b
+            if a != b {
+                return a > b;
+            }
+            let rank = |t: &str| beta_number(t).unwrap_or(u64::MAX);
+            rank(tag) > rank(current)
         }
         _ => false,
     }
@@ -290,6 +302,20 @@ mod tests {
         assert_eq!(parse_version("없음"), None);
         assert!(is_newer("v2.1", "2.0") && !is_newer("v2.0", "2.0") && !is_newer("v1.6", "2.0"));
         assert!(is_newer("v2.0.1", "2.0") && !is_newer("x", "2.0"));
+    }
+
+    #[test]
+    fn beta_versions() {
+        assert!(is_newer("v3.2.0-beta.3", "3.1.1"));
+        assert!(!is_newer("v3.2.0-beta.3", "3.2.0-beta.3"));
+        assert!(is_newer("v3.2.0-beta.4", "3.2.0-beta.3"));
+        assert!(is_newer("v3.2.0", "3.2.0-beta.3"));
+        assert!(!is_newer("v3.2.0-beta.3", "3.2.0"));
+        assert!(!is_newer("v3.1.1", "3.2.0-beta.3"));
+        assert!(is_newer("v3.2.1", "3.2.0"));
+        assert_eq!(beta_number("v3.2.0 베타3"), Some(3));
+        let a = vec![json!({"name": "MabiMML_v3.2.0-beta.4_PDF.exe", "browser_download_url": "u", "size": 1})];
+        assert_eq!(pick_asset(&a).unwrap().url, "u");
     }
 
     #[test]

@@ -18,6 +18,15 @@ MIDI / MusicXML / 악보 PDF 파일을 PC판 마비노기 MML(MML@멜로디,화�
   --mobile-text, --mml-text 글자   파일 대신 MML 글자를 직접 넣기
   --rearrange                3파트 이하 MML도 편곡 단계를 거침
   --split-players            모바일 MML의 1~3파트, 4~6파트를 두 사람 PC 악보로 나눔
+  --players N|auto           합주: N명(2~8)이 함께 치도록 나눔. auto 는 음을 빼지 않고 한 사람 한 장에 들어가는 인원
+  --by-instrument            합주를 원곡 악기(트랙)별로 나누고 합주자마다 어울리는 마비노기 악기를 정함 (합주 켜짐)
+  --auto-drums               합주에서 드럼 트랙이 없으면 박자에 맞춘 드럼을 만들어 드럼 세트 합주자로
+  --drum-style 모양           자동 드럼 모양: 기본, 풍성하게, 단순하게
+  --auto-bass                합주에서 곡 화음을 따라 베이스 합주자를 자동으로 만듦
+  --drum-compact             드럼 글자 아끼기 (고스트·잘게 친 하이햇 빼기, 볼륨 한 가지)
+  --drum-merge               드럼 합주자는 한도 안에서 여러 장을 한 장으로 합침
+  --mobile                   모바일용으로 내보냄 (한 사람 6파트, 파트마다 2400자, 빈틈 메우기)
+  --no-compact               글자 수 줄이기(n번호, c-/b+ 표기)를 쓰지 않음
   --instrument 악기          연주 악기 (높게 나는 악기는 낮춰 적음)
   --no-low-limit             o2e 아래 음을 올리지 않음
   --fill-gaps auto|on|off    짧은 빈틈 메우기
@@ -29,6 +38,8 @@ MIDI / MusicXML / 악보 PDF 파일을 PC판 마비노기 MML(MML@멜로디,화�
   --no-jabchiel              자브키엘의 악보집용 맞춤을 하지 않음
   --sustain all|bass|off     페달 처리
   --audiveris 경로           Audiveris 실행 파일 경로 (지정하면 기억)
+  --audio-mode piano|song|song-inst|server|server-band|general  음원(mp3·m4a·wav)·링크 채보 방식: 피아노 곡 / 노래·밴드(멜로디 라인 유지) / 노래·밴드(원곡 악기 유지, 악기별 합주) / 고품질(서버, 하루 10곡, 6분까지) / 밴드 곡 고품질 합주(서버+내 PC) / 일반
+  --audio-ai                 노래·밴드(멜로디 라인 유지) 채보 뒤 AI(Claude, 서버 중계)로 편곡 다듬기
   --re-ocr                   PDF/이미지를 다시 인식
   --list                     트랙 목록만 보여주고 끝냄
   -r, --rank 랭크            작곡 랭크 (기본 1)
@@ -64,6 +75,15 @@ struct Args {
     mobile_text: Option<String>,
     rearrange: bool,
     split_players: bool,
+    players: Option<usize>,
+    by_instrument: bool,
+    mobile: bool,
+    auto_drums: bool,
+    drum_style: Option<String>,
+    drum_compact: bool,
+    auto_bass: bool,
+    drum_merge: bool,
+    no_compact: bool,
     instrument: String,
     no_low_limit: bool,
     fill_gaps: String,
@@ -76,6 +96,10 @@ struct Args {
     sustain: String,
     audiveris: Option<String>,
     re_ocr: bool,
+    audio_mode: crate::audio::AudioMode,
+    grid_set: bool,
+    audio_ai: bool,
+    volume_set: bool,
     list: bool,
     rank: String,
     with_song: bool,
@@ -149,6 +173,26 @@ fn parse(argv: &[String]) -> Result<Option<Args>, String> {
             "--mobile-text" | "--mml-text" => a.mobile_text = Some(val(&mut i)?),
             "--rearrange" => a.rearrange = true,
             "--split-players" => a.split_players = true,
+            "--by-instrument" => a.by_instrument = true,
+            "--mobile" => a.mobile = true,
+            "--auto-drums" => a.auto_drums = true,
+            "--drum-compact" => a.drum_compact = true,
+            "--auto-bass" => a.auto_bass = true,
+            "--drum-merge" => a.drum_merge = true,
+            "--drum-style" => a.drum_style = Some(choice(val(&mut i)?, &["기본", "풍성하게", "단순하게"], "--drum-style")?),
+            "--no-compact" => a.no_compact = true,
+            "--players" => {
+                let v = val(&mut i)?;
+                a.players = Some(if v.trim().eq_ignore_ascii_case("auto") {
+                    0
+                } else {
+                    let n = int(v, "--players")?;
+                    if !(1..=8).contains(&n) {
+                        return Err("--players 는 1~8 또는 auto".into());
+                    }
+                    n as usize
+                });
+            }
             "--instrument" => {
                 let v = val(&mut i)?;
                 let names: Vec<&str> = INSTRUMENTS.iter().map(|x| x.0).collect();
@@ -165,6 +209,8 @@ fn parse(argv: &[String]) -> Result<Option<Args>, String> {
             "--sustain" => a.sustain = choice(val(&mut i)?, &["all", "bass", "off"], "--sustain")?,
             "--audiveris" => a.audiveris = Some(val(&mut i)?),
             "--re-ocr" => a.re_ocr = true,
+            "--audio-ai" => a.audio_ai = true,
+            "--audio-mode" => a.audio_mode = crate::audio::AudioMode::from_key(&choice(val(&mut i)?, &["piano", "general", "song", "song-inst", "server", "server-band"], "--audio-mode")?),
             "--list" => a.list = true,
             "-r" | "--rank" => a.rank = val(&mut i)?,
             "--with-song" => a.with_song = true,
@@ -180,12 +226,16 @@ fn parse(argv: &[String]) -> Result<Option<Args>, String> {
                     return Err("--grid 는 8, 16, 32, 64 중 하나".into());
                 }
                 a.grid = g;
+                a.grid_set = true;
             }
             "--auto-detail" => a.auto_detail = true,
             "--no-pedal" => a.no_pedal = true,
             "--no-expression" => a.no_expression = true,
             "--triplet" => a.triplet = choice(val(&mut i)?, &["auto", "off", "on"], "--triplet")?,
-            "--volume" => a.volume = val(&mut i)?,
+            "--volume" => {
+                a.volume = val(&mut i)?;
+                a.volume_set = true;
+            }
             "--volume-step" => a.volume_step = int(val(&mut i)?, "--volume-step")?,
             "--fit" => a.fit = choice(val(&mut i)?, &["split", "truncate", "none"], "--fit")?,
             "-t" | "--transpose" => a.transpose = int(val(&mut i)?, "--transpose")?,
@@ -210,6 +260,20 @@ fn parse(argv: &[String]) -> Result<Option<Args>, String> {
 }
 
 pub fn main(argv: &[String]) -> i32 {
+    // 관리용(도움말에 없음): AI 중계 서버가 받아 줄 지시문 SHA-256 목록을 만든다
+    if argv.len() == 2 && argv[0] == "--dump-ai-prompts" {
+        use sha2::Digest;
+        let texts = crate::ai::relay_systems(&crate::gui::ai_choices_static());
+        let ids: Vec<String> = texts.iter().map(|t| crate::ai::py_json(&serde_json::json!(format!("{:x}", sha2::Sha256::digest(t.as_bytes()))), None).trim_matches('"').to_string()).collect();
+        let out = serde_json::json!({"version": crate::VERSION, "sha256": ids, "texts": texts});
+        return match std::fs::write(&argv[1], serde_json::to_string_pretty(&out).unwrap()) {
+            Ok(()) => 0,
+            Err(e) => {
+                eprintln!("{}", e);
+                1
+            }
+        };
+    }
     let a = match parse(argv) {
         Ok(Some(a)) => a,
         Ok(None) => return 0,
@@ -221,6 +285,20 @@ pub fn main(argv: &[String]) -> i32 {
     if a.input.is_none() && a.mobile_text.is_none() {
         eprintln!("mabimml: 오류: 변환할 파일이나 --mobile-text 를 지정하세요");
         return 2;
+    }
+    // 음원에서 채보한 곡은 세기가 들쭉날쭉하고 박이 맞춰져 있으니 32분음표 격자·볼륨 고정이 기본
+    let mut a = a;
+    if a.input.as_deref().is_some_and(|p| crate::audio::is_audio_ext(&crate::omr::ext_of(p)) || crate::audio_yt::is_link(p)) {
+        if !a.grid_set {
+            a.grid = 32;
+        }
+        if !a.volume_set {
+            a.volume = "none".into();
+        }
+        if matches!(a.audio_mode, crate::audio::AudioMode::SongInst | crate::audio::AudioMode::ServerBand) {
+            a.by_instrument = true;
+            a.drums = true;
+        }
     }
     let pv: Vec<i64> = a.part_volume.split(',').map(|x| x.trim().parse::<i64>().map(|v| v.clamp(-7, 7))).collect::<Result<_, _>>().unwrap_or_default();
     if pv.len() != 3 {
@@ -246,6 +324,8 @@ pub fn main(argv: &[String]) -> i32 {
             pedal: !a.no_pedal,
             expression: !a.no_expression,
             re_ocr: a.re_ocr,
+            audio_mode: a.audio_mode,
+            audio_ai: a.audio_ai,
             ..Default::default()
         };
         match load_song(a.input.as_ref().unwrap(), &lo) {
@@ -326,14 +406,42 @@ pub fn main(argv: &[String]) -> i32 {
         keep_original: !a.rearrange,
         sustain: if a.no_pedal { "off".into() } else { a.sustain.clone() },
         split_players: a.split_players,
+        players: if a.by_instrument { a.players.unwrap_or(0) } else { a.players.unwrap_or(1) },
+        ensemble: a.players.is_some() || a.by_instrument,
+        by_instrument: a.by_instrument,
         jabchiel: !a.no_jabchiel,
         roles: Some(roles),
         include_drums: a.drums,
+        auto_drums: a.auto_drums,
+        drum_compact: a.drum_compact,
+        auto_bass: a.auto_bass,
+        drum_merge: a.drum_merge,
+        drum_style: a.drum_style.clone().unwrap_or_else(|| "기본".into()),
+        flats: !a.no_compact,
+        n_numbers: !a.no_compact,
         ..Default::default()
     };
-    if crate::ranks::limits_for(&opts.rank, opts.no_song, None).is_err() {
-        eprintln!("알 수 없는 랭크: {} (사용 가능: {}, 무제한)", opts.rank, rank_order().join(", "));
+    if opts.rank == "무제한" || crate::ranks::limits_for(&opts.rank, opts.no_song, None).is_err() {
+        eprintln!("알 수 없는 랭크: {} (사용 가능: {})", opts.rank, rank_order().join(", "));
         return 2;
+    }
+    if a.mobile {
+        let m = match crate::convert::mobile_export(&song, &opts) {
+            Ok(m) => m,
+            Err(e) => {
+                eprintln!("{}", e);
+                return 1;
+            }
+        };
+        let text = m.text();
+        println!("{}", text);
+        if let Some(o) = &a.output {
+            if let Err(e) = crate::pyfmt::write_text(o, text + "\n") {
+                eprintln!("저장 실패: {}", e);
+                return 1;
+            }
+        }
+        return 0;
     }
     let res = match convert_song(&song, &opts) {
         Ok(r) => r,
@@ -355,7 +463,8 @@ pub fn main(argv: &[String]) -> i32 {
         let name = a
             .input
             .as_ref()
-            .and_then(|p| std::path::Path::new(p).file_stem().map(|s| s.to_string_lossy().into_owned()))
+            .map(|p| crate::audio_yt::last_download(p).map(|f| f.to_string_lossy().into_owned()).unwrap_or_else(|| p.clone()))
+            .and_then(|p| std::path::Path::new(&p).file_stem().map(|s| s.to_string_lossy().into_owned()))
             .unwrap_or_else(|| "붙여넣은MML".into());
         match write_split(&res, dir, &name) {
             Ok(paths) => {
@@ -381,6 +490,20 @@ pub fn main(argv: &[String]) -> i32 {
             Err(e) => {
                 eprintln!("{}", e);
                 return 1;
+            }
+        }
+        // 합주면 합주자마다 따로 (파일이름_p01_악기.mid)
+        let mut players: Vec<i64> = res.scores.iter().map(|s| s.player).filter(|p| *p > 0).collect();
+        players.sort();
+        players.dedup();
+        for p in players {
+            let group: Vec<_> = res.scores.iter().filter(|s| s.player == p).cloned().collect();
+            let inst = group.first().map(|s| s.instrument.clone()).unwrap_or_default();
+            let stem = pv.strip_suffix(".mid").unwrap_or(pv);
+            let path = format!("{}_p{:02}_{}.mid", stem, p, if inst.is_empty() { "기본" } else { inst.as_str() });
+            let prog = crate::convert::preview_program(&inst);
+            if let Err(e) = write_preview(&group, &path, res.sound_shift, prog, false) {
+                eprintln!("{}", e);
             }
         }
     }
