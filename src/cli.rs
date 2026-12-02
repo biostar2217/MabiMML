@@ -271,7 +271,7 @@ pub fn main(argv: &[String]) -> i32 {
     }
     // 음원에서 채보한 곡은 세기가 들쭉날쭉하고 박이 맞춰져 있으니 32분음표 격자·볼륨 고정이 기본
     let mut a = a;
-    if a.input.as_deref().is_some_and(|p| crate::audio::is_audio_ext(&crate::omr::ext_of(p))) {
+    if a.input.as_deref().is_some_and(|p| crate::audio::is_audio_ext(&crate::omr::ext_of(p)) || crate::audio_yt::is_link(p)) {
         if !a.grid_set {
             a.grid = 32;
         }
@@ -445,7 +445,8 @@ pub fn main(argv: &[String]) -> i32 {
         let name = a
             .input
             .as_ref()
-            .and_then(|p| std::path::Path::new(p).file_stem().map(|s| s.to_string_lossy().into_owned()))
+            .map(|p| crate::audio_yt::last_download(p).map(|f| f.to_string_lossy().into_owned()).unwrap_or_else(|| p.clone()))
+            .and_then(|p| std::path::Path::new(&p).file_stem().map(|s| s.to_string_lossy().into_owned()))
             .unwrap_or_else(|| "붙여넣은MML".into());
         match write_split(&res, dir, &name) {
             Ok(paths) => {

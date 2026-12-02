@@ -185,6 +185,12 @@ fn read_xml_files(files: &[String]) -> Res<Song> {
 }
 
 pub fn load_song(path: &str, o: &LoadOpts) -> Res<Song> {
+    if crate::audio_yt::is_link(path) {
+        let f = crate::audio_yt::download(path, o.progress.as_ref(), o.log).map_err(|e| {
+            if o.progress.as_ref().is_some_and(|p| p.is_cancelled()) { ConvError::Cancelled } else { ConvError::Msg(e) }
+        })?;
+        return load_song(&f.to_string_lossy(), o);
+    }
     let ext = omr::ext_of(path);
     if let Some(p) = &o.progress {
         if !will_recognize(path, o.keep_omr, o.re_ocr) {

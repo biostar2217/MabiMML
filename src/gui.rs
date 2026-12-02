@@ -420,6 +420,9 @@ pub struct App {
     player: PianoPlayer,
     replay: bool,
     dialogs: Vec<Dialog>,
+    // 유튜브 링크 창
+    yt_open: bool,
+    yt_url: String,
     // 직접 입력 창
     direct_open: bool,
     direct_saved: Vec<Vec<String>>,
@@ -560,6 +563,8 @@ impl App {
             player: PianoPlayer::new(),
             replay: false,
             dialogs: vec![],
+            yt_open: false,
+            yt_url: String::new(),
             direct_open: false,
             direct_saved: vec![vec![String::new()], vec![String::new()], vec![String::new()]],
             direct_status: String::new(),
@@ -784,7 +789,7 @@ impl App {
         }
         self.other.transpose = 0;
         self.new_song_reset(path);
-        if crate::audio::is_audio_ext(&crate::omr::ext_of(path)) {
+        if crate::audio::is_audio_ext(&crate::omr::ext_of(path)) || crate::audio_yt::is_link(path) {
             // 음원 채보 곡: 박을 맞춰 두므로 32분음표 격자(균형)·볼륨 기록 안 함이 알맞음
             self.other.quality = QUALITY_PRESETS[1].0.into();
             self.quality_chosen();
@@ -807,7 +812,7 @@ impl App {
         self.status.clear();
         let re_ocr = self.other.re_ocr;
         let omr_new = will_recognize(path, true, re_ocr);
-        let is_audio = crate::audio::is_audio_ext(&crate::omr::ext_of(path));
+        let is_audio = crate::audio::is_audio_ext(&crate::omr::ext_of(path)) || crate::audio_yt::is_link(path);
         let audio_mode = self.audio_mode;
         let prog = if is_audio {
             Progress::new(&["음원 채보 중", "MML 만드는 중"], Some(&[90.0, 10.0]))
@@ -876,7 +881,14 @@ impl App {
                 self.error("파일 읽기 실패", &e);
             }
             LoadMsg::Loaded(song) => {
-                let path = self.loading.as_ref().unwrap().path.clone();
+                let mut path = self.loading.as_ref().unwrap().path.clone();
+                // 유튜브 링크는 받은 파일 이름(영상 제목)으로 보여 주고 저장 이름에 씀
+                if let Some(f) = crate::audio_yt::last_download(&path) {
+                    path = f.to_string_lossy().into_owned();
+                    if let Some(l) = self.loading.as_mut() {
+                        l.path = path.clone();
+                    }
+                }
                 self.show_song(&path, song.clone());
                 // MML 만들기도 백그라운드에서 (큰 MIDI 는 오래 걸릴 수 있음)
                 let opts = self.convert_options();
@@ -2972,6 +2984,9 @@ impl App {
             if self.accent(ui, "파일 열기…").on_hover_text("MIDI, MusicXML, 악보 PDF·그림, MML 텍스트, 음원(mp3·m4a·wav 등). 창에 끌어다 놓아도 됩니다").clicked() {
                 self.open_file();
             }
+            if ui.button("유튜브 링크…").on_hover_text("유튜브 링크를 붙여넣으면 소리를 받아 위 '음원' 방식으로 채보합니다").clicked() {
+                self.yt_open = true;
+            }
             ui.checkbox(&mut self.other.re_ocr, "다시 인식").on_hover_text("PDF 악보를 열 때 예전 인식 결과를 쓰지 않고 새로 인식합니다");
             let mut am = self.audio_mode;
             egui::ComboBox::from_id_salt("audio_mode")
@@ -3913,6 +3928,44 @@ impl App {
         send
     }
 
+    fn yt_window(&mut self, ctx: &egui::Context) {
+        if !self.yt_open {
+            return;
+        }
+        let mut open = true;
+        let mut go = false;
+        let mode = self.audio_mode;
+        egui::Window::new("유튜브 링크로 열기").open(&mut open).default_width(520.0).resizable(false).collapsible(false).show(ctx, |ui| {
+            ui.label("유튜브 영상 링크를 붙여넣으세요 (예: https://www.youtube.com/watch?v=...)");
+            let r = ui.add(egui::TextEdit::singleline(&mut self.yt_url).desired_width(f32::INFINITY).hint_text("https://"));
+            if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                go = true;
+            }
+            ui.label(format!("채보 방식: {}  (위쪽 '음원:' 칸에서 바꿀 수 있어요)", mode.label()));
+            ui.label(RichText::new("본인이 쓸 수 있는 영상만 받아 주세요. 처음 한 번은 받기 도구(yt-dlp)를 내려받습니다.").size(11.5));
+            ui.horizontal(|ui| {
+                if self.accent(ui, "받아서 채보").clicked() {
+                    go = true;
+                }
+                if ui.button("클립보드에서 붙여넣기").clicked() {
+                    if let Ok(t) = arboard::Clipboard::new().and_then(|mut c| c.get_text()) {
+                        self.yt_url = t.trim().to_string();
+                    }
+                }
+            });
+        });
+        if go {
+            let url = self.yt_url.trim().to_string();
+            if crate::audio_yt::is_link(&url) {
+                open = false;
+                self.load(&url);
+            } else {
+                self.status = "https:// 로 시작하는 링크를 넣어 주세요".into();
+            }
+        }
+        self.yt_open = open;
+    }
+
     fn direct_window(&mut self, ctx: &egui::Context) {
         if !self.direct_open {
             return;
@@ -4569,6 +4622,7 @@ impl eframe::App for App {
             self.results(ui, ctx, if compact { 2.0 } else { 3.0 });
         });
         self.direct_window(ctx);
+        self.yt_window(ctx);
         self.feedback_window(ctx);
         self.loading_window(ctx);
         self.download_window(ctx);

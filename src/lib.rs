@@ -4,6 +4,7 @@ pub mod ai;
 pub mod arrange;
 pub mod audio;
 pub mod audio_sep;
+pub mod audio_yt;
 pub mod bundle;
 pub mod cli;
 pub mod config;
