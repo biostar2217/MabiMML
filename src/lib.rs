@@ -31,5 +31,5 @@ pub mod sheet;
 pub mod theme;
 pub mod zipread;
 
-pub const VERSION: &str = "3.2.0-beta.8";
+pub const VERSION: &str = "3.2.0-beta.9";
 pub const AUTHOR: &str = "LT 남븝";

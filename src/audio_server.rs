@@ -483,10 +483,12 @@ fn submit_and_wait(path_or_url: &str, prog: Option<&Arc<Progress>>, log: Log) ->
             }
             _ => {
                 let frac = (started.elapsed().as_secs_f64() / (started.elapsed().as_secs_f64() + eta).max(1.0)).min(0.99);
+                // 저속·고속 모두 서버가 주는 대기 순번을 보여 준다
+                let kind = if st.get("speed").and_then(|v| v.as_str()).unwrap_or(spd.as_str()) == "fast" { "고품질(고속)" } else { "고품질(저속)" };
                 let msg = if pos > 0 {
-                    format!("고품질 채보 대기 {}번째 · 약 {}분 남음", pos, (eta / 60.0).ceil() as i64)
+                    format!("{} 대기 {}번째 · 약 {}분 남음", kind, pos, (eta / 60.0).ceil().max(1.0) as i64)
                 } else {
-                    format!("고품질 채보 중 · 약 {}분 남음", (eta / 60.0).ceil().max(1.0) as i64)
+                    format!("{} 채보 중 · 약 {}분 남음", kind, (eta / 60.0).ceil().max(1.0) as i64)
                 };
                 if let Some(p) = prog {
                     p.set(Some(frac), Some(&msg));
