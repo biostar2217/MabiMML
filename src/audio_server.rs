@@ -1144,6 +1144,32 @@ fn accomp_name(local: &Result<crate::audio::BandBacking, String>) -> String {
     }
 }
 
+/// 한 번에 켜는 현악 화음은 각 음이 같은 세기로 지속된다. 선율과 겹치는 화음만
+/// 두 갈래 중 작은 세기의 3/4 이하로 두고, 연타마다 v가 흔들리지 않게 MML 두 단계 간격으로 내린다.
+fn soften_string_chords(parts: &mut [Part]) {
+    const TWO_VOLUME_STEPS: u8 = 17; // MIDI 세기 127 × 2 / MML 볼륨 15
+    let [lead, strings, ..] = parts else { return };
+    if strings.name != "Strings (chords)" {
+        return;
+    }
+    let melody = &lead.notes;
+    // top_three는 같은 시작의 음을 모으고, play_melody는 겹치지 않는 한 줄을 만든다.
+    for block in strings.notes.chunk_by_mut(|a, b| a.start == b.start) {
+        if block.len() < 2 {
+            continue;
+        }
+        let start = block[0].start;
+        let end = block.iter().map(|n| n.end).fold(f64::INFINITY, f64::min);
+        let first = melody.partition_point(|m| m.end <= start + 1e-6);
+        let overlapping = melody[first..].iter().take_while(|m| m.start < end - 1e-6);
+        let Some(lead_vel) = overlapping.map(|m| m.vel).min() else { continue };
+        for n in block {
+            let target = (u16::from(n.vel.min(lead_vel)) * 3 / 4) as u8;
+            n.vel = if target < TWO_VOLUME_STEPS { target.max(1) } else { target / TWO_VOLUME_STEPS * TWO_VOLUME_STEPS };
+        }
+    }
+}
+
 /// 멜로디·코드(격자에 맞춘 것)와 베이스·드럼으로 밴드 합주 트랙을 만든다 (밴드 곡 고품질 합주·리듬게임곡).
 /// envs: 크기 흐름을 따로 줄 때 (없으면 반주 정보의 것)
 fn band_tracks(
@@ -1282,7 +1308,8 @@ pub fn transcribe_band(path: &str, prog: Option<&Arc<Progress>>, log: Log) -> Re
     let melody = parts.next().unwrap_or_default();
     let chords = parts.next().unwrap_or_default();
     let onsets: Vec<(f64, f64)> = beats.as_ref().map(|b| b.1.clone()).unwrap_or_default();
-    let out = band_tracks(&grid, melody, chords, local, prog, log, None, &onsets)?;
+    let mut out = band_tracks(&grid, melody, chords, local, prog, log, None, &onsets)?;
+    soften_string_chords(&mut out);
     Ok(finish(&out, &grid, "밴드 곡 고품질 합주", log))
 }
 
@@ -2014,6 +2041,7 @@ pub fn transcribe_rhythm(path: &str, prog: Option<&Arc<Progress>>, log: Log) -> 
     let onsets: Vec<(f64, f64)> = local.as_ref().map(|l| l.onsets.clone()).unwrap_or_default();
     let mut out = band_tracks(&grid, Part { notes: melody, ..Default::default() }, Part { notes: chords, ..Default::default() }, band, prog, log, envs, &onsets)?;
     lift_melody(&mut out);
+    soften_string_chords(&mut out);
     Ok(finish(&out, &grid, "리듬게임곡 고품질", log))
 }
 
@@ -2046,6 +2074,24 @@ mod tests {
         assert_eq!(r.iter().map(|x| (x.start, x.end)).collect::<Vec<_>>(), vec![(1.0, 2.0), (2.0, 4.0), (4.0, 5.0)]);
         let t = top_three(vec![n(0.0, 1.0, 48), n(0.0, 1.0, 60), n(0.0, 1.0, 64), n(0.0, 1.0, 67), n(1.0, 2.0, 50)], 0.125);
         assert_eq!(t.iter().map(|x| x.pitch).collect::<Vec<_>>(), vec![60, 64, 67, 50]);
+    }
+
+    #[test]
+    fn string_chords_follow_the_overlapping_lead() {
+        let n = |start, end, pitch, vel| ANote { start, end, pitch, vel };
+        let mel = vec![n(1.0, 1.5, 72, 100), n(1.5, 2.0, 71, 68), n(3.5, 4.5, 74, 80)];
+        let ch = vec![
+            n(0.0, 1.0, 60, 90), n(0.0, 1.0, 64, 90), // 끝에서 선율과 맞닿음
+            n(1.0, 2.0, 57, 90), n(1.0, 2.0, 60, 90), n(1.0, 2.0, 64, 90),
+            n(3.0, 4.0, 60, 90), n(3.0, 3.5, 64, 90), // 선율이 들어올 때는 단음
+            n(4.0, 4.5, 67, 90),
+        ];
+        let mut parts = [Part { notes: mel, ..Default::default() }, Part { name: "Piano (chords)".into(), notes: ch, ..Default::default() }];
+        soften_string_chords(&mut parts);
+        assert!(parts[1].notes.iter().all(|n| n.vel == 90));
+        parts[1].name = "Strings (chords)".into();
+        soften_string_chords(&mut parts);
+        assert_eq!(parts[1].notes.iter().map(|n| n.vel).collect::<Vec<_>>(), [90, 90, 51, 51, 51, 90, 90, 90]);
     }
 
     #[test]
