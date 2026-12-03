@@ -165,11 +165,13 @@ pub struct LoadOpts<'a> {
     pub audio_mode: crate::audio::AudioMode,
     /// 음원 채보 뒤 AI로 편곡 다듬기 (선택, 기본 끔)
     pub audio_ai: bool,
+    /// 음원의 이 구간(시작초, 끝초)만 채보 (6분 넘는 곡). 링크는 받은 뒤에 자름
+    pub audio_section: Option<(f64, f64)>,
 }
 
 impl Default for LoadOpts<'_> {
     fn default() -> Self {
-        LoadOpts { audiveris: None, log: None, keep_omr: true, pedal: true, expression: true, re_ocr: false, progress: None, audio_mode: Default::default(), audio_ai: false }
+        LoadOpts { audiveris: None, log: None, keep_omr: true, pedal: true, expression: true, re_ocr: false, progress: None, audio_mode: Default::default(), audio_ai: false, audio_section: None }
     }
 }
 
@@ -194,13 +196,65 @@ fn read_xml_files(files: &[String]) -> Res<Song> {
     Ok(merge_songs(songs))
 }
 
+/// Song::source 값: 음원 채보(내 PC·서버)로 만든 곡. 읽기는 MIDI 와 같지만 박 격자는 이미 맞춰져 있다
+pub const SOURCE_AUDIO: &str = "audio";
+
+/// 음원 채보 방식·구간만 바꾼 읽기 설정 (구간 자르기·자동 방식의 내 PC 대체용)
+fn audio_opts<'a>(o: &LoadOpts<'a>, mode: crate::audio::AudioMode, ai: bool, section: Option<(f64, f64)>) -> LoadOpts<'a> {
+    LoadOpts {
+        audiveris: o.audiveris.clone(),
+        log: o.log,
+        keep_omr: o.keep_omr,
+        pedal: o.pedal,
+        expression: o.expression,
+        re_ocr: o.re_ocr,
+        progress: o.progress.clone(),
+        audio_mode: mode,
+        audio_ai: ai,
+        audio_section: section,
+    }
+}
+
 pub fn load_song(path: &str, o: &LoadOpts) -> Res<Song> {
+    // 고른 구간만: 잘라 낸 임시 WAV 를 같은 방식으로 채보 (링크는 아래에서 받은 뒤 여기로 돌아옴)
+    if let Some((s, e)) = o.audio_section {
+        if crate::audio::is_audio_ext(&omr::ext_of(path)) {
+            if let Some(l) = o.log {
+                l(&format!("{} ~ {} 구간만 채보합니다", crate::audio_auto::mmss(s), crate::audio_auto::mmss(e)));
+            }
+            let f = crate::audio_auto::trim_to_wav(path, s, e).map_err(ConvError::Msg)?;
+            return load_song(&f.to_string_lossy(), &audio_opts(o, o.audio_mode, o.audio_ai, None));
+        }
+    }
+    // 자동 (추천): 서버 결과로 노래 곡 / 연주곡을 골라 채보, 서버를 못 쓰면 내 PC 노래 방식
+    if o.audio_mode == crate::audio::AudioMode::Auto && crate::audio::is_audio_ext(&omr::ext_of(path)) {
+        let cancelled = || o.progress.as_ref().is_some_and(|p| p.is_cancelled());
+        let smf = match crate::audio_auto::transcribe_auto(path, o.progress.as_ref(), o.log) {
+            Ok(v) => v,
+            Err(_) if cancelled() => return Err(ConvError::Cancelled),
+            Err(crate::audio_auto::AutoErr::Fail(e)) => return Err(ConvError::Msg(e)),
+            Err(crate::audio_auto::AutoErr::Fallback(e)) => {
+                if let Some(l) = o.log {
+                    l(&format!("자동: 고품질 서버를 쓸 수 없어 내 PC 노래 방식으로 채보합니다 ({})", e));
+                }
+                return load_song(path, &audio_opts(o, crate::audio::AudioMode::Song, false, None));
+            }
+        };
+        let mut song = crate::midi_io::read_midi_bytes(&smf, o.pedal, o.expression)?;
+        song.source = SOURCE_AUDIO.into();
+        if song.title.is_empty() {
+            song.title = Path::new(path).file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+        }
+        return Ok(song);
+    }
     // 고품질(서버): 음원을 채보 서버로. 링크는 아래에서 먼저 내 PC에 받아 길이(6분)를 확인한 뒤 그 파일을 보낸다
     if o.audio_mode == crate::audio::AudioMode::Server && crate::audio::is_audio_ext(&omr::ext_of(path)) {
         let smf = crate::audio_server::transcribe(path, o.progress.as_ref(), o.log).map_err(|e| {
             if o.progress.as_ref().is_some_and(|p| p.is_cancelled()) { ConvError::Cancelled } else { ConvError::Msg(e) }
         })?;
         let mut song = crate::midi_io::read_midi_bytes(&smf, o.pedal, o.expression)?;
+        // 채보 결과는 이미 박 격자에 맞춘 것: MIDI 처럼 다시 맞추지 않게 표시 (convert_song 참고)
+        song.source = SOURCE_AUDIO.into();
         if song.title.is_empty() {
             song.title = Path::new(path).file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
         }
@@ -218,6 +272,8 @@ pub fn load_song(path: &str, o: &LoadOpts) -> Res<Song> {
             if o.progress.as_ref().is_some_and(|p| p.is_cancelled()) { ConvError::Cancelled } else { ConvError::Msg(e) }
         })?;
         let mut song = crate::midi_io::read_midi_bytes(&smf, o.pedal, o.expression)?;
+        // 채보 결과는 이미 박 격자에 맞춘 것: MIDI 처럼 다시 맞추지 않게 표시 (convert_song 참고)
+        song.source = SOURCE_AUDIO.into();
         if song.title.is_empty() {
             song.title = Path::new(path).file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
         }
@@ -283,6 +339,11 @@ pub fn load_song(path: &str, o: &LoadOpts) -> Res<Song> {
             if o.progress.as_ref().is_some_and(|p| p.is_cancelled()) { ConvError::Cancelled } else { ConvError::Msg(e) }
         })?;
         let mut song = crate::midi_io::read_midi_bytes(&smf, o.pedal, o.expression)?;
+        // 채보 결과는 이미 박 격자에 맞춘 것: MIDI 처럼 다시 맞추지 않게 표시 (convert_song 참고)
+        // 피아노·일반(빠름)은 박 격자에 맞추지 않은 채보라 MIDI 처럼 다시 맞춘다 (노래 방식만 이미 격자에 맞춤)
+        if matches!(o.audio_mode, crate::audio::AudioMode::Song | crate::audio::AudioMode::SongInst) {
+            song.source = SOURCE_AUDIO.into();
+        }
         if song.title.is_empty() {
             song.title = Path::new(path).file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
         }
@@ -771,7 +832,11 @@ pub fn arrange_players(song: &Song, opts: &Options, players: usize, warnings: &m
         let v: Vec<Note> = qmap[&i].iter().map(|n| n.with_pitch(fold_pitch(n.pitch + opts.transpose + offset))).collect();
         qmap.insert(i, v);
         if opts.low_limit && range.is_none() {
-            let (lowered, moved) = raise_low_notes(&qmap[&i]);
+            // 음원 채보의 멜로디 줄은 프레이즈째 (음 하나씩 접으면 지그재그). 베이스·화음 줄은 통째로 올리면 멜로디 위로
+            // 올라가므로 예전처럼 음 하나씩 (12-03 시험: 노래 방식 기타리스트에서 반주가 멜로디 위로 15→57%)
+            let name = tracks[i].name.to_lowercase();
+            let melody_line = ["melody", "vocal", "lead"].iter().any(|k| name.starts_with(k));
+            let (lowered, moved) = if song.source == SOURCE_AUDIO && melody_line { crate::arrange::raise_low_phrases(&qmap[&i]) } else { raise_low_notes(&qmap[&i]) };
             raised.extend(moved);
             if lift {
                 qmap.insert(i, lowered);
@@ -934,6 +999,7 @@ pub fn arrange_players(song: &Song, opts: &Options, players: usize, warnings: &m
     if opts.sustain != "off" {
         parts = per_player(&parts, |c| apply_sustain(c, &opts.sustain));
     }
+    // 'MIDI만'(auto): 음원 채보 결과(source audio)는 채보 때 이미 길이를 정했으므로 메우지 않는다
     if opts.fill_gaps == "on" || (opts.fill_gaps == "auto" && song.source == "midi") {
         let mut filled = 0;
         parts = per_player(&parts, |c| {
@@ -1435,7 +1501,13 @@ pub fn convert_song(song: &Song, opts: &Options) -> Res<ConvResult> {
     if opts.split_players && !opts.ensemble && song.source == "mml" && song.tracks.iter().skip(3).any(|t| !t.notes.is_empty()) {
         return split_players(song, opts);
     }
-    if opts.align_start && song.source == "midi" {
+    // 음원 채보 결과는 박마다 셋잇단 자동 고르기를 하지 않는다: 이미 곧은 격자(16분·박)에 맞춘 음을
+    // 박마다 셋잇단/곧은 격자로 다시 고르면 리듬이 절뚝인다. 셋잇단 '켜기'를 직접 고른 경우는 그대로
+    if song.source == SOURCE_AUDIO && opts.triplet == "auto" {
+        return convert_song(song, &Options { triplet: "off".into(), ..opts.clone() });
+    }
+    // 앞 빈 마디 지우기는 음원 채보 결과에도 (박 맞추기가 앞에 여유를 둔다). 곧은 격자에 맞은 음이면 시작 보정은 0
+    if opts.align_start && (song.source == "midi" || song.source == SOURCE_AUDIO) {
         let (s2, notes) = align_song(song);
         let mut res = convert_song(&s2, &Options { align_start: false, ..opts.clone() })?;
         let mut w = notes;
@@ -2921,4 +2993,49 @@ pub fn write_preview(scores: &[Score], path: &str, shift: i64, program: i64, fla
     let (bytes, skipped) = preview_midi(scores, shift, program, flat_tempo)?;
     std::fs::write(path, bytes).map_err(msg)?;
     Ok(skipped)
+}
+
+#[cfg(test)]
+mod audio_source_tests {
+    use super::*;
+    use crate::model::{Note, Track};
+
+    fn song(source: &str) -> Song {
+        // 첫 박: 셋잇단 8분 셋 (0·32·64), 둘째 박부터: 짧은 빈틈(12) 뒤 다음 음
+        let notes = vec![
+            Note::new(0.0, 32.0, 60, 90.0),
+            Note::new(32.0, 64.0, 62, 90.0),
+            Note::new(64.0, 96.0, 64, 90.0),
+            Note::new(96.0, 180.0, 65, 90.0),
+            Note::new(192.0, 288.0, 67, 90.0),
+        ];
+        Song { tracks: vec![Track::new("Vocal", notes)], tempos: vec![(0.0, 120.0)], timesigs: vec![(0.0, 4, 4)], source: source.into(), ..Default::default() }
+    }
+
+    fn melody(source: &str) -> Vec<(f64, f64)> {
+        // 음원 채보 기본값과 같은 격자 32 (곧은 12 유닛, 셋잇단 16 유닛)
+        let res = convert_song(&song(source), &Options { grid: 32, ..Options::default() }).unwrap();
+        res.parts_notes[0].iter().filter(|n| n.vel != 0.0).map(|n| (n.start, n.end)).collect()
+    }
+
+    #[test]
+    fn midi_still_requantized() {
+        let m = melody("midi");
+        // 박마다 셋잇단 자동: 셋잇단 자리 그대로, 짧은 빈틈은 메움
+        assert_eq!(m[1].0, 32.0);
+        assert_eq!(m[2].0, 64.0);
+        assert_eq!(m[3].1, 192.0);
+    }
+
+    #[test]
+    fn audio_not_requantized() {
+        let a = melody(SOURCE_AUDIO);
+        // 음원 채보 결과: 곧은 격자만(셋잇단 자동 고르기 없음), 빈틈 메우기 없음
+        assert!(a.iter().all(|(s, e)| s % 12.0 == 0.0 && e % 12.0 == 0.0), "{:?}", a);
+        assert_eq!(a[3].1, 180.0);
+        // 셋잇단을 끈 MIDI 와 같은 결과 (빈틈 메우기만 다름)
+        let off = convert_song(&song("midi"), &Options { grid: 32, triplet: "off".into(), fill_gaps: "off".into(), ..Options::default() }).unwrap();
+        let o: Vec<(f64, f64)> = off.parts_notes[0].iter().filter(|n| n.vel != 0.0).map(|n| (n.start, n.end)).collect();
+        assert_eq!(a, o);
+    }
 }

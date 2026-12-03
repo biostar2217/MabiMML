@@ -4,6 +4,8 @@ pub mod ai;
 pub mod arrange;
 pub mod audio;
 pub mod audio_arrange;
+pub mod audio_auto;
+pub mod audio_play;
 pub mod audio_sep;
 pub mod audio_server;
 pub mod audio_yt;

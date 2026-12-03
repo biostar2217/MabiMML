@@ -19,7 +19,8 @@ pub fn quantize_mono(notes: &[ANote], grid: f64, min_len: f64) -> Vec<ANote> {
     quantize_mono_with(notes, grid, min_len, false)
 }
 
-/// keep_short: 격자보다 짧아 0이 된 음도 한 칸 길이로 살림 (빠른 가사 멜로디용)
+/// keep_short: 격자보다 짧아 0이 된 음도 한 칸 길이로 살림 (빠른 가사 멜로디용).
+/// 이때 세기가 audio::REARTIC_VEL 인 음(같은 높이로 다시 부른 음절)은 앞 음과 이어 붙이지 않는다
 pub fn quantize_mono_with(notes: &[ANote], grid: f64, min_len: f64, keep_short: bool) -> Vec<ANote> {
     let q = |t: f64| (t / grid).round() * grid;
     let mut v: Vec<ANote> = notes
@@ -47,7 +48,9 @@ pub fn quantize_mono_with(notes: &[ANote], grid: f64, min_len: f64, keep_short: 
             if p.end > n.start {
                 p.end = n.start;
             }
-            if p.pitch == n.pitch && n.start - p.end < grid - 1e-9 {
+            // 멜로디(keep_short)에서 같은 높이로 다시 부른 음(REARTIC_VEL 표시)은 붙이지 않고 앞 음을 그 자리에서 끊는다
+            let reartic = keep_short && n.vel == crate::audio::REARTIC_VEL;
+            if p.pitch == n.pitch && n.start - p.end < grid - 1e-9 && !reartic {
                 p.end = p.end.max(n.end);
                 continue;
             }

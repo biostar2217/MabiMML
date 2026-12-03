@@ -40,10 +40,14 @@ pub enum AudioMode {
     ServerOst,
     /// 리듬게임곡 고품질: 밴드 곡 고품질 합주 + Beat This! 박·마디에 맞추기(절반 빠르기 고침) + 신스 리드도 멜로디로
     ServerRhythm,
+    /// 자동 (추천): 서버 결과의 보컬 비율로 노래 곡(고품질 서버) / 연주곡(OST 고품질)을 알아서 고름.
+    /// 서버가 안 되면 내 PC 노래 방식으로 (audio_auto.rs)
+    Auto,
 }
 
 impl AudioMode {
-    pub const ALL: [AudioMode; 8] = [
+    pub const ALL: [AudioMode; 9] = [
+        AudioMode::Auto,
         AudioMode::Piano,
         AudioMode::Song,
         AudioMode::SongInst,
@@ -55,7 +59,7 @@ impl AudioMode {
     ];
     /// 채보 서버를 쓰는 방식 (하루 횟수에 셈)
     pub fn uses_server(self) -> bool {
-        matches!(self, AudioMode::Server | AudioMode::ServerBand | AudioMode::ServerOst | AudioMode::ServerRhythm)
+        matches!(self, AudioMode::Server | AudioMode::ServerBand | AudioMode::ServerOst | AudioMode::ServerRhythm | AudioMode::Auto)
     }
     pub fn label(self) -> &'static str {
         match self {
@@ -67,6 +71,7 @@ impl AudioMode {
             AudioMode::ServerBand => "밴드 곡 고품질 합주 (서버 + 내 PC)",
             AudioMode::ServerOst => "OST 고품질 (서버 + 내 PC)",
             AudioMode::ServerRhythm => "리듬게임곡 고품질 (서버 + 내 PC)",
+            AudioMode::Auto => "자동 (추천)",
         }
     }
     pub fn key(self) -> &'static str {
@@ -79,6 +84,7 @@ impl AudioMode {
             AudioMode::ServerBand => "server-band",
             AudioMode::ServerOst => "server-ost",
             AudioMode::ServerRhythm => "server-rhythm",
+            AudioMode::Auto => "auto",
         }
     }
     pub fn from_key(s: &str) -> AudioMode {
@@ -90,6 +96,7 @@ impl AudioMode {
             "server-band" => AudioMode::ServerBand,
             "server-ost" => AudioMode::ServerOst,
             "server-rhythm" => AudioMode::ServerRhythm,
+            "auto" => AudioMode::Auto,
             _ => AudioMode::Piano,
         }
     }
@@ -175,7 +182,7 @@ fn need_files(mode: AudioMode) -> Vec<&'static str> {
         AudioMode::Song => v.extend(["scnet.int8.onnx", "basic_pitch.onnx", "crepe_tiny.onnx"]),
         AudioMode::SongInst => v.extend(["htdemucs_6s_core.onnx", "basic_pitch.onnx", "crepe_tiny.onnx"]),
         AudioMode::ServerBand | AudioMode::ServerOst | AudioMode::ServerRhythm => v.extend(["htdemucs_6s_core.onnx", "basic_pitch.onnx"]),
-        AudioMode::Server => return vec![],
+        AudioMode::Server | AudioMode::Auto => return vec![],
     }
     v
 }
@@ -315,7 +322,7 @@ pub fn ensure_files(mode: AudioMode, prog: Option<&Arc<Progress>>, log: Log) -> 
     Ok(())
 }
 pub fn missing_files(mode: AudioMode) -> Vec<&'static str> {
-    if mode == AudioMode::Server {
+    if matches!(mode, AudioMode::Server | AudioMode::Auto) {
         return vec![];
     }
     let mut need = vec!["onnxruntime.dll"];
@@ -324,7 +331,7 @@ pub fn missing_files(mode: AudioMode) -> Vec<&'static str> {
         AudioMode::General => "basic_pitch.onnx",
         AudioMode::Song => "scnet.int8.onnx",
         AudioMode::SongInst | AudioMode::ServerBand | AudioMode::ServerOst | AudioMode::ServerRhythm => "htdemucs_6s_core.onnx",
-        AudioMode::Server => unreachable!(),
+        AudioMode::Server | AudioMode::Auto => unreachable!(),
     });
     if matches!(mode, AudioMode::Song | AudioMode::SongInst | AudioMode::ServerBand | AudioMode::ServerOst | AudioMode::ServerRhythm) {
         need.push("basic_pitch.onnx");
@@ -1288,7 +1295,7 @@ pub fn transcribe_parts(path: &str, mode: AudioMode, prog: Option<&Arc<Progress>
             AudioMode::General => 0.03,
             AudioMode::Song => 1.0,
             AudioMode::SongInst => 0.7,
-            AudioMode::Server | AudioMode::ServerBand | AudioMode::ServerOst | AudioMode::ServerRhythm => 1.0,
+            AudioMode::Server | AudioMode::ServerBand | AudioMode::ServerOst | AudioMode::ServerRhythm | AudioMode::Auto => 1.0,
         };
         p.stage(0, Some((secs * per_sec).max(1.0)), "");
     }
@@ -1320,7 +1327,7 @@ pub fn transcribe_parts(path: &str, mode: AudioMode, prog: Option<&Arc<Progress>
         }
         AudioMode::Song => song_parts(lr, sr, false, prog, log),
         AudioMode::SongInst => song_parts(lr, sr, true, prog, log),
-        AudioMode::Server | AudioMode::ServerBand | AudioMode::ServerOst | AudioMode::ServerRhythm => Err("고품질(서버) 방식은 서버에서 채보합니다".to_string()),
+        AudioMode::Server | AudioMode::ServerBand | AudioMode::ServerOst | AudioMode::ServerRhythm | AudioMode::Auto => Err("고품질(서버) 방식은 서버에서 채보합니다".to_string()),
     }?;
     envs.push(("all", all_env));
     Ok((parts, drums, beats, chroma, envs))
@@ -2027,11 +2034,107 @@ pub fn vocal_melody(y: &[f32], prog: Option<&Arc<Progress>>) -> Result<Vec<ANote
         .collect();
     let dbmax = db.iter().cloned().fold(f32::MIN, f32::max);
     let voiced: Vec<bool> = (0..n_frames).map(|t| per[t] > 0.45 && db[t] > dbmax - 40.0).collect();
-    Ok(segment_melody(&midi, &voiced, HOP as f64 / 16000.0))
+    // 음절 나누기용 짧은 창(20 ms) 크기: 위의 1024 창(64 ms)은 같은 음 두 음절 사이의 짧은 골을 뭉갠다
+    let short_db: Vec<f32> = (0..n_frames)
+        .map(|t| {
+            let c = t * HOP;
+            let a = c.saturating_sub(HOP).min(y.len());
+            let b = (c + HOP).min(y.len());
+            if b <= a {
+                return -120.0;
+            }
+            let ms = y[a..b].iter().map(|v| (*v as f64).powi(2)).sum::<f64>() / (b - a) as f64;
+            (10.0 * (ms + 1e-12).log10()) as f32
+        })
+        .collect();
+    Ok(segment_melody_with(&midi, &voiced, HOP as f64 / 16000.0, Some(Syllables { db: &short_db, per: &per_raw })))
+}
+
+/// 같은 높이로 다시 부른 음("다-다"의 둘째 음절) 표시. 세기 칸에 실어 보내고(나중에 원곡 크기로 다시 정함),
+/// audio_arrange::quantize_mono_with 가 이 음은 앞 음과 이어 붙이지 않는다
+pub const REARTIC_VEL: u8 = 91;
+
+/// 음절 찾기 재료 (프레임마다): 짧은 창 크기(dB)와 CREPE 확신도(거르기 전)
+pub struct Syllables<'a> {
+    pub db: &'a [f32],
+    pub per: &'a [f32],
+}
+
+/// 다시 부름 사이 최소 간격 (떨림·트레몰로가 쪼개지지 않게)
+const REARTIC_MIN: f64 = 0.12;
+/// 크기 골 깊이 (양옆 120 ms 안의 가장 큰 크기보다 이만큼 작아야)
+const REARTIC_DIP_DB: f32 = 6.0;
+
+/// 한 음 [a, b) 안에서 음절이 새로 시작하는 프레임들 (크기 골 뒤 다시 커짐, 또는 무성 2프레임 이상 뒤 다시 유성)
+fn reartic_points(a: usize, b: usize, hop: f64, syl: &Syllables) -> Vec<usize> {
+    let m = (REARTIC_MIN / hop).round().max(1.0) as usize;
+    if b < a + 2 * m || b > syl.db.len() || b > syl.per.len() {
+        return vec![];
+    }
+    // 3프레임 평균 크기
+    let es: Vec<f32> = (a..b)
+        .map(|t| {
+            let lo = t.saturating_sub(1).max(a);
+            let hi = (t + 2).min(b);
+            syl.db[lo..hi].iter().sum::<f32>() / (hi - lo) as f32
+        })
+        .collect();
+    let len = b - a;
+    let mut cand: Vec<usize> = Vec::new(); // 음 안 위치 (0 기준)
+    // 1) 크기 골: 둘레 ±2 에서 가장 작고, 양옆 m 프레임 안 최고점보다 6 dB 넘게 낮음 → 반쯤 다시 커진 곳에서 나눔
+    for t in 2..len.saturating_sub(2) {
+        let here = es[t];
+        if es[t - 2..=t + 2].iter().any(|v| *v < here) || es[t - 1] <= here {
+            continue;
+        }
+        let left = es[t.saturating_sub(m)..t].iter().cloned().fold(f32::MIN, f32::max);
+        let right = es[t + 1..(t + 1 + m).min(len)].iter().cloned().fold(f32::MIN, f32::max);
+        let depth = left.min(right) - here;
+        if depth < REARTIC_DIP_DB {
+            continue;
+        }
+        if let Some(u) = (t + 1..(t + 1 + m).min(len)).find(|&u| es[u] >= here + depth / 2.0) {
+            cand.push(u);
+        }
+    }
+    // 2) 무성(확신도 0.3 미만) 2프레임 이상 뒤 다시 유성(0.5 이상)
+    let mut t = 1;
+    while t < len {
+        if syl.per[a + t] < 0.3 && syl.per[a + t - 1] >= 0.3 {
+            let mut r = t;
+            while r < len && syl.per[a + r] < 0.3 {
+                r += 1;
+            }
+            if r - t >= 2 && r < len && syl.per[a + r] >= 0.5 {
+                cand.push(r);
+            }
+            t = r;
+            continue;
+        }
+        t += 1;
+    }
+    cand.sort_unstable();
+    cand.dedup();
+    let mut out = Vec::new();
+    let mut last = 0usize;
+    for c in cand {
+        if c >= last + m && c + m <= len {
+            out.push(a + c);
+            last = c;
+        }
+    }
+    out
 }
 
 /// 음높이 곡선을 음표로: 유성 구간마다, 5프레임 평균을 반올림한 음이 7프레임 넘게 바뀌면 새 음
 pub fn segment_melody(midi: &[f64], voiced: &[bool], hop: f64) -> Vec<ANote> {
+    segment_melody_with(midi, voiced, hop, None)
+}
+
+/// syl 이 있으면 같은 높이로 길게 이어진 음도 음절이 새로 시작하는 곳(크기 골·무성 뒤 다시 유성)에서 나누고,
+/// 그 둘째 음은 세기 REARTIC_VEL 로 표시한다 (박 맞출 때 다시 붙지 않게).
+/// 유성 구간이 60 ms 이상 끊긴 뒤 같은 높이로 다시 시작한 음도 같은 표시 (60 ms 미만 끊김은 잡음으로 보고 예전처럼 붙임)
+pub fn segment_melody_with(midi: &[f64], voiced: &[bool], hop: f64, syl: Option<Syllables>) -> Vec<ANote> {
     let n = midi.len();
     let mut out = Vec::new();
     let mut i = 0;
@@ -2087,10 +2190,35 @@ pub fn segment_melody(midi: &[f64], voiced: &[bool], hop: f64) -> Vec<ANote> {
         out.push((i + k0, i + len, median(k0, len)));
         i = j;
     }
-    out.into_iter()
-        .filter(|(a, b, _)| (*b - *a) as f64 * hop >= 0.08)
-        .map(|(a, b, p)| ANote { start: a as f64 * hop, end: b as f64 * hop, pitch: p.round().clamp(0.0, 127.0) as u8, vel: 90 })
-        .collect()
+    // (시작, 끝, 높이, 다시 부름)
+    let mut pieces: Vec<(usize, usize, f64, bool)> = Vec::new();
+    for (a, b, p) in out {
+        let cuts = syl.as_ref().map(|s| reartic_points(a, b, hop, s)).unwrap_or_default();
+        let mut s0 = a;
+        for c in cuts {
+            pieces.push((s0, c, p, s0 != a));
+            s0 = c;
+        }
+        pieces.push((s0, b, p, s0 != a));
+    }
+    let mut notes: Vec<(ANote, bool)> = pieces
+        .into_iter()
+        .filter(|(a, b, _, _)| (*b - *a) as f64 * hop >= 0.08)
+        .map(|(a, b, p, r)| (ANote { start: a as f64 * hop, end: b as f64 * hop, pitch: p.round().clamp(0.0, 127.0) as u8, vel: 90 }, r))
+        .collect();
+    if syl.is_some() {
+        for k in 1..notes.len() {
+            let (prev, cur) = (notes[k - 1].0, notes[k].0);
+            if notes[k].1 || prev.pitch != cur.pitch || cur.start - prev.start < REARTIC_MIN - 1e-9 {
+                continue;
+            }
+            // 유성 구간이 끊겼다가 같은 높이로 다시: 60 ms 이상 끊겼으면 새 음절
+            if cur.start - prev.end >= 0.06 - 1e-9 {
+                notes[k].1 = true;
+            }
+        }
+    }
+    notes.into_iter().map(|(n, r)| ANote { vel: if r { REARTIC_VEL } else { n.vel }, ..n }).collect()
 }
 /// 소리 → 크로마 (n 8192, hop 2048 ≈ 93ms, 60Hz~2kHz, 로그 압축). 반주 코드 읽기용
 pub fn audio_chroma(x: &[f32], sr: u32) -> ChromaFrames {
@@ -2404,6 +2532,77 @@ pub fn fit_tempo(on: &[(f64, f64)]) -> Option<(f64, f64, f64)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 프레임 10 ms 짜리 합성 곡선: (음높이, 짧은 창 크기 dB, 확신도)
+    fn syl_notes(midi: &[f64], db: &[f32], per: &[f32]) -> Vec<ANote> {
+        let voiced: Vec<bool> = per.iter().map(|p| *p > 0.45).collect();
+        segment_melody_with(midi, &voiced, 0.01, Some(Syllables { db, per }))
+    }
+
+    #[test]
+    fn same_pitch_syllables_split_at_dip() {
+        // "다-다": 같은 높이 0.7초, 가운데 50 ms 동안 크기가 15 dB 떨어졌다 다시 커짐 (유성은 유지)
+        let n = 70;
+        let midi = vec![60.0; n];
+        let db: Vec<f32> = (0..n).map(|t| if (33..38).contains(&t) { -25.0 } else { -10.0 }).collect();
+        let per = vec![0.9f32; n];
+        let v = syl_notes(&midi, &db, &per);
+        assert_eq!(v.len(), 2, "{:?}", v);
+        assert_eq!(v[0].vel, 90);
+        assert_eq!(v[1].vel, REARTIC_VEL);
+        assert!((v[1].start - 0.37).abs() < 0.03, "{:?}", v);
+        // 박 맞출 때(16분 = 0.125초) 다시 붙지 않음
+        let q = crate::audio_arrange::quantize_mono_with(&v, 0.125, 0.125, true);
+        assert_eq!(q.len(), 2, "{:?}", q);
+        assert_eq!(q[0].end, q[1].start);
+    }
+
+    #[test]
+    fn unvoiced_reentry_splits() {
+        // 무성 자음 3프레임 (확신도만 떨어짐, 거른 유성은 이어짐)
+        let n = 60;
+        let midi = vec![62.0; n];
+        let db = vec![-10.0f32; n];
+        let per: Vec<f32> = (0..n).map(|t| if (28..31).contains(&t) { 0.1 } else { 0.9 }).collect();
+        let voiced = vec![true; n];
+        let v = segment_melody_with(&midi, &voiced, 0.01, Some(Syllables { db: &db, per: &per }));
+        assert_eq!(v.len(), 2, "{:?}", v);
+        assert_eq!(v[1].vel, REARTIC_VEL);
+    }
+
+    #[test]
+    fn vibrato_stays_one_note() {
+        // 떨림: ±0.4 반음, 6 Hz, 크기도 ±2.5 dB 로 출렁임 → 한 음
+        let n = 150;
+        let midi: Vec<f64> = (0..n).map(|t| 60.0 + 0.4 * (2.0 * std::f64::consts::PI * 6.0 * t as f64 * 0.01).sin()).collect();
+        let db: Vec<f32> = (0..n).map(|t| -10.0 + 2.5 * (2.0 * std::f32::consts::PI * 6.0 * t as f32 * 0.01).sin()).collect();
+        let per = vec![0.9f32; n];
+        let v = syl_notes(&midi, &db, &per);
+        assert_eq!(v.len(), 1, "{:?}", v);
+    }
+
+    #[test]
+    fn short_voicing_glitch_still_merges() {
+        // 유성 끊김 30 ms(잡음) → 표시 없음, 박 맞추면 한 음 / 80 ms 끊김 → 다시 부름
+        let mk = |gap: usize| {
+            let n = 40 + gap + 40;
+            let midi = vec![64.0; n];
+            let db = vec![-10.0f32; n];
+            let per: Vec<f32> = (0..n).map(|t| if (40..40 + gap).contains(&t) { 0.1 } else { 0.9 }).collect();
+            syl_notes(&midi, &db, &per)
+        };
+        let a = mk(3);
+        assert_eq!(a.len(), 2);
+        assert_eq!(a[1].vel, 90);
+        // 8분(0.25초) 격자: 두 음이 맞닿게 됨 → 표시 없으면 이어 붙임, 표시 있으면 따로
+        let qa = crate::audio_arrange::quantize_mono_with(&a, 0.25, 0.25, true);
+        assert_eq!(qa.len(), 1, "{:?} -> {:?}", a, qa);
+        let b = mk(8);
+        assert_eq!(b[1].vel, REARTIC_VEL);
+        let qb = crate::audio_arrange::quantize_mono_with(&b, 0.25, 0.25, true);
+        assert_eq!(qb.len(), 2, "{:?} -> {:?}", b, qb);
+        assert_eq!(qb[0].end, qb[1].start);
+    }
 
     #[test]
     fn melody_gaps_filled_from_lead() {

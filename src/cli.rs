@@ -38,7 +38,10 @@ MIDI / MusicXML / 악보 PDF 파일을 PC판 마비노기 MML(MML@멜로디,화�
   --no-jabchiel              자브키엘의 악보집용 맞춤을 하지 않음
   --sustain all|bass|off     페달 처리
   --audiveris 경로           Audiveris 실행 파일 경로 (지정하면 기억)
-  --audio-mode piano|song|song-inst|server|server-band|server-ost|server-rhythm|general  음원(mp3·m4a·wav)·링크 채보 방식: 피아노 곡 / 노래·밴드(멜로디 라인 유지) / 노래·밴드(원곡 악기 유지, 악기별 합주) / 고품질(서버, 하루 10곡, 6분까지) / 밴드 곡 고품질 합주(서버+내 PC) / OST 고품질(서버+내 PC) / 리듬게임곡 고품질(서버+내 PC) / 일반
+  --audio-mode auto|piano|song|song-inst|server|server-band|server-ost|server-rhythm|general  음원(mp3·m4a·wav)·링크 채보 방식: 자동(서버가 노래/연주곡을 골라 줌, 안 되면 내 PC 노래 방식) / 피아노 곡 / 노래·밴드(멜로디 라인 유지) / 노래·밴드(원곡 악기 유지, 악기별 합주) / 고품질(서버, 하루 10곡, 6분까지) / 밴드 곡 고품질 합주(서버+내 PC) / OST 고품질(서버+내 PC) / 리듬게임곡 고품질(서버+내 PC) / 일반
+  --audio-start <초> --audio-end <초>  음원의 이 구간만 채보 (6분 넘는 곡)
+  --arrange-style clean|groove|full  고품질(서버) 채보의 편곡 후보: 깔끔하게 / 원곡 리듬(기본) / 풍성하게
+  --audio-auto-section       6분 넘는 음원 파일이면 되풀이를 찾아 추천 구간만 채보
   --audio-ai                 노래·밴드(멜로디 라인 유지) 채보 뒤 AI(Claude, 서버 중계)로 편곡 다듬기
   --re-ocr                   PDF/이미지를 다시 인식
   --list                     트랙 목록만 보여주고 끝냄
@@ -99,6 +102,9 @@ struct Args {
     audio_mode: crate::audio::AudioMode,
     grid_set: bool,
     audio_ai: bool,
+    audio_start: Option<f64>,
+    audio_end: Option<f64>,
+    audio_auto_section: bool,
     volume_set: bool,
     list: bool,
     rank: String,
@@ -210,7 +216,16 @@ fn parse(argv: &[String]) -> Result<Option<Args>, String> {
             "--audiveris" => a.audiveris = Some(val(&mut i)?),
             "--re-ocr" => a.re_ocr = true,
             "--audio-ai" => a.audio_ai = true,
-            "--audio-mode" => a.audio_mode = crate::audio::AudioMode::from_key(&choice(val(&mut i)?, &["piano", "general", "song", "song-inst", "server", "server-band", "server-ost", "server-rhythm"], "--audio-mode")?),
+            "--audio-mode" => a.audio_mode = crate::audio::AudioMode::from_key(&choice(val(&mut i)?, &["auto", "piano", "general", "song", "song-inst", "server", "server-band", "server-ost", "server-rhythm"], "--audio-mode")?),
+            "--audio-start" => a.audio_start = Some(val(&mut i)?.trim().parse().map_err(|_| "--audio-start: 초를 숫자로 적으세요".to_string())?),
+            "--audio-end" => a.audio_end = Some(val(&mut i)?.trim().parse().map_err(|_| "--audio-end: 초를 숫자로 적으세요".to_string())?),
+            "--audio-auto-section" => a.audio_auto_section = true,
+            "--arrange-style" => {
+                let v = choice(val(&mut i)?, &["clean", "groove", "full"], "--arrange-style")?;
+                if let Some(st) = crate::audio_play::Style::from_key(&v) {
+                    crate::audio_play::set_style(st);
+                }
+            }
             "--list" => a.list = true,
             "-r" | "--rank" => a.rank = val(&mut i)?,
             "--with-song" => a.with_song = true,
@@ -318,6 +333,25 @@ pub fn main(argv: &[String]) -> i32 {
             }
         }
     } else {
+        // 구간: --audio-start/--audio-end 가 먼저, 없으면 --audio-auto-section 추천 (음원 파일만)
+        let input = a.input.clone().unwrap_or_default();
+        let mut section = match (a.audio_start, a.audio_end) {
+            (None, None) => None,
+            (s, e) => Some((s.unwrap_or(0.0), e.unwrap_or(f64::MAX))),
+        };
+        if section.is_none() && a.audio_auto_section && crate::audio::is_audio_ext(&crate::omr::ext_of(&input)) {
+            match crate::audio_auto::inspect(&input) {
+                Ok((_, Some((s, e, why)))) => {
+                    println!("추천 구간 {} ~ {}: {}", crate::audio_auto::mmss(s), crate::audio_auto::mmss(e), why);
+                    section = Some((s, e));
+                }
+                Ok((secs, None)) => println!("곡 길이 {} (6분 이하라 전체를 채보)", crate::audio_auto::mmss(secs)),
+                Err(e) => {
+                    eprintln!("{}", e);
+                    return 1;
+                }
+            }
+        }
         let lo = LoadOpts {
             audiveris: a.audiveris.clone(),
             log: Some(&printer),
@@ -326,6 +360,7 @@ pub fn main(argv: &[String]) -> i32 {
             re_ocr: a.re_ocr,
             audio_mode: a.audio_mode,
             audio_ai: a.audio_ai,
+            audio_section: section,
             ..Default::default()
         };
         match load_song(a.input.as_ref().unwrap(), &lo) {
