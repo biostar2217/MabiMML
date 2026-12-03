@@ -340,7 +340,10 @@ pub fn load_song(path: &str, o: &LoadOpts) -> Res<Song> {
         })?;
         let mut song = crate::midi_io::read_midi_bytes(&smf, o.pedal, o.expression)?;
         // 채보 결과는 이미 박 격자에 맞춘 것: MIDI 처럼 다시 맞추지 않게 표시 (convert_song 참고)
-        song.source = SOURCE_AUDIO.into();
+        // 피아노·일반(빠름)은 박 격자에 맞추지 않은 채보라 MIDI 처럼 다시 맞춘다 (노래 방식만 이미 격자에 맞춤)
+        if matches!(o.audio_mode, crate::audio::AudioMode::Song | crate::audio::AudioMode::SongInst) {
+            song.source = SOURCE_AUDIO.into();
+        }
         if song.title.is_empty() {
             song.title = Path::new(path).file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
         }

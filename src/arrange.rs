@@ -323,8 +323,10 @@ pub fn raise_low_phrases(notes: &[Note]) -> (Vec<Note>, Vec<f64>) {
                     k += 12;
                 }
                 for i in ph.iter() {
-                    moved.push(out[*i].start);
-                    let p = out[*i].pitch + k;
+                    if out[*i].pitch < LOW_LIMIT {
+                        moved.push(out[*i].start);
+                    }
+                    let p = fold_pitch(out[*i].pitch + k);
                     out[*i] = out[*i].with_pitch(p);
                 }
             }
@@ -489,6 +491,6 @@ mod low_phrase_tests {
         let (out, moved) = raise_low_phrases(&v);
         let ps: Vec<i64> = out.iter().map(|x| x.pitch).collect();
         assert_eq!(ps, vec![55, 50, 57, 50]);
-        assert_eq!(moved.len(), 3);
+        assert_eq!(moved.len(), 1);
     }
 }

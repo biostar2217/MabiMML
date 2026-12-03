@@ -177,8 +177,11 @@ pub fn groove_slots(grid: &Grid, onsets: &[(f64, f64)]) -> Option<Vec<usize>> {
     }
     let mut w = vec![0.0f64; bs];
     let mut bars = std::collections::BTreeSet::new();
+    // 타격이 박보다 늘 조금 늦거나 이르면 그만큼 빼고 칸에 모은다 (드럼 틀과 같음)
+    let times: Vec<f64> = onsets.iter().map(|o| o.0).collect();
+    let phase = grid.phase(&times);
     for &(t, v) in onsets {
-        let s = grid.slot(t, 0.0);
+        let s = grid.slot(t, phase);
         w[s.rem_euclid(bs as i64) as usize] += v.max(0.0);
         bars.insert(s.div_euclid(bs as i64));
     }
@@ -206,7 +209,7 @@ pub fn groove_slots(grid: &Grid, onsets: &[(f64, f64)]) -> Option<Vec<usize>> {
         }
     }
     pick.sort();
-    Some(pick)
+    (pick.len() >= 2).then_some(pick)
 }
 
 fn beat_slots(bpb: usize, every: usize) -> Vec<usize> {
@@ -252,8 +255,18 @@ fn clashes(p: u8, melody: &[ANote], a: f64, b: f64) -> bool {
             return true;
         }
         let d = (m.pitch as i32 - p as i32).rem_euclid(12);
-        d == 0 || d == 1 || d == 11
+        d == 1 || d == 11
     })
+}
+
+/// 실제로 귀에 거슬리는 거리: 멜로디와 반주 음 사이가 단2도·장7도·단9도 (두 옥타브쯤 떨어진 장7도는 괜찮다)
+fn dissonant(melody_pitch: u8, p: u8) -> bool {
+    matches!((melody_pitch as i32 - p as i32).abs(), 1 | 11 | 13)
+}
+
+/// 반주 음이 [a,b) 멜로디와 같은 음이름인지 (옥타브 아래 겹침은 허용하되 다른 음이 있으면 그쪽을 먼저)
+fn doubles(p: u8, melody: &[ANote], a: f64, b: f64) -> bool {
+    melody_over(melody, a, b).any(|m| m.pitch % 12 == p % 12)
 }
 
 /// [a,b) 에서 반주 음 p 가 처음 부딪히는 멜로디 음의 시작 (안 부딪히면 b). a 에서 이미 부딪히면 a
@@ -352,7 +365,7 @@ pub fn arrange_lines(chords: &[ANote], melody: &[ANote], grid: &Grid, groove: Op
             // 부딪히면 가까운 다른 코드 음, 다 부딪히면 쉼
             let mut order: Vec<usize> = (0..n).collect();
             order.sort_by_key(|i| i.abs_diff(want));
-            if let Some(&i) = order.iter().find(|i| !clashes(v[**i], melody, t, e)) {
+            if let Some(&i) = order.iter().find(|i| !clashes(v[**i], melody, t, e) && !doubles(v[**i], melody, t, e)).or_else(|| order.iter().find(|i| !clashes(v[**i], melody, t, e))) {
                 harm.push(ANote { start: t, end: e, pitch: v[i], vel: sp.vel });
             } else if let Some((p, cut)) = order.iter().map(|i| (v[*i], clash_free_until(v[*i], melody, t, e))).filter(|(_, c)| *c >= t + q * 2.0 - 1e-6).max_by(|a, b| a.1.total_cmp(&b.1)) {
                 // 치는 동안 멜로디가 코드 음을 지나가면 통째로 빼지 않고, 처음 부딪히는 멜로디 음 앞에서 끊는다 (8분 이상 남을 때)
@@ -370,12 +383,7 @@ pub fn arrange_lines(chords: &[ANote], melody: &[ANote], grid: &Grid, groove: Op
             let fifth = (sp.bass + 7) % 12;
             let first = if same && k % 2 == 1 && sp.pcs.contains(&fifth) { fifth } else { sp.bass };
             // 멜로디와 반음·장7도(옥타브 무시)로 부딪히면 다른 코드 음 (근음 → 5음 → 나머지), 다 부딪히면 처음 것
-            let bad = |pc: u8| {
-                melody_over(melody, t, e).any(|m| {
-                    let d = (m.pitch as i32 - pc as i32).rem_euclid(12);
-                    d == 1 || d == 11
-                })
-            };
+            let bad = |pc: u8| melody_over(melody, t, e).any(|m| dissonant(m.pitch, bass_pitch(pc)));
             let mut cands = vec![first, sp.bass];
             if sp.pcs.contains(&fifth) {
                 cands.push(fifth);
@@ -428,8 +436,10 @@ pub fn arrange_block(chords: &[ANote], melody: &[ANote], grid: &Grid, groove: Op
                 continue;
             }
             for p in voicing(&sp.pcs, ceiling(melody, t, e, bar)) {
-                if !clashes(p, melody, t, e) {
-                    out.push(ANote { start: t, end: e, pitch: p, vel: sp.vel });
+                // 부딪히는 멜로디 음 앞에서 끊음 (8분 이상 남을 때), 처음부터 부딪히면 뺌
+                let cut = clash_free_until(p, melody, t, e);
+                if cut >= t + q * 2.0 - 1e-6 || (cut >= e - 1e-6 && e - t >= q * 0.99) {
+                    out.push(ANote { start: t, end: cut, pitch: p, vel: sp.vel });
                 }
             }
         }
@@ -649,10 +659,7 @@ pub fn audit(melody: &[ANote], accomp: &[&[ANote]], bar: f64) -> Audit {
             if over.iter().any(|m| m.pitch <= n.pitch) {
                 cross += 1;
             }
-            if over.iter().any(|m| {
-                let d = (m.pitch as i32 - n.pitch as i32).rem_euclid(12);
-                d == 1 || d == 11
-            }) {
+            if over.iter().any(|m| dissonant(m.pitch, n.pitch)) {
                 clash += 1;
             }
         }
