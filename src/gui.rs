@@ -449,6 +449,8 @@ pub struct App {
     quota_rx: Option<Receiver<Result<crate::audio_server::Quota, String>>>,
     /// 남은 횟수를 마지막으로 물은 때 (실패하면 창이 열려 있는 동안 다시 묻기용)
     quota_at: Option<Instant>,
+    /// 남은 횟수를 마지막으로 못 받은 까닭 (화면에 보여 줘서 '준비 중'과 구분)
+    quota_err: Option<String>,
     audio_file: String,
     // 직접 입력 창
     direct_open: bool,
@@ -611,6 +613,7 @@ impl App {
             quota: None,
             quota_rx: None,
             quota_at: None,
+            quota_err: None,
             audio_file: String::new(),
             direct_open: false,
             direct_saved: vec![vec![String::new()], vec![String::new()], vec![String::new()]],
@@ -4407,20 +4410,30 @@ impl App {
                 (M::Piano, "피아노 곡 (내 PC)", "피아노 전용 모델이라 가장 정확해요"),
                 (M::General, "그 밖의 곡 · 빠르게 (내 PC)", "어떤 악기든 빠르게, 덜 정확"),
             ];
-            // 아직 못 받았으면(받기 실패·창을 다른 길로 연 경우) 창이 열려 있는 동안 10초마다 다시 묻는다
-            if self.quota.is_none() && self.quota_rx.is_none() && self.quota_at.map_or(true, |t| t.elapsed() >= Duration::from_secs(10)) {
+            // 창이 열려 있는 동안 다시 묻는다: 못 받았으면 10초, 고속이 닫혀 있으면 30초, 받았으면 2분마다
+            // (예전엔 한 번 받으면 끝이라, 그때 고속이 잠깐 닫혀 있었으면 창을 다시 열 때까지 '준비 중'으로 남음)
+            let again = match &self.quota {
+                None => 10,
+                Some(q) if !q.fast_available => 30,
+                Some(_) => 120,
+            };
+            if self.quota_rx.is_none() && self.quota_at.map_or(true, |t| t.elapsed() >= Duration::from_secs(again)) {
                 self.start_quota();
             }
             if self.quota_rx.is_some() {
                 ui.ctx().request_repaint_after(Duration::from_millis(200));
-            } else if self.quota.is_none() {
-                ui.ctx().request_repaint_after(Duration::from_secs(10));
+            } else {
+                ui.ctx().request_repaint_after(Duration::from_secs(again));
             }
             if let Some(rx) = &self.quota_rx {
                 if let Ok(r) = rx.try_recv() {
                     self.quota_rx = None;
-                    if let Ok(q) = r {
-                        self.quota = Some(q);
+                    match r {
+                        Ok(q) => {
+                            self.quota = Some(q);
+                            self.quota_err = None;
+                        }
+                        Err(e) => self.quota_err = Some(e),
                     }
                 }
             }
@@ -4433,6 +4446,7 @@ impl App {
                 if m == M::ServerRhythm {
                     if mode.uses_server() {
                         // 고품질 속도: 저속(대기열) / 고속(런포드). 남은 횟수는 서버에서 받은 값
+                        let known = self.quota.is_some();
                         let q = self.quota.clone().unwrap_or_default();
                         let mut spd = crate::audio_server::speed();
                         let before = spd.clone();
@@ -4441,11 +4455,24 @@ impl App {
                             ui.label("   고품질 속도");
                             ui.radio_value(&mut spd, "slow".to_string(), format!("저속 (차례 기다림){}", count(q.slow)));
                             ui.add_enabled_ui(q.fast_available, |ui| {
-                                let label = if q.fast_available { format!("고속{}", count(q.fast)) } else { "고속 (준비 중)".to_string() };
+                                // 아직 못 받았으면 '확인 중', 서버가 닫혀 있다고 답했을 때만 '준비 중'
+                                let label = if q.fast_available {
+                                    format!("고속{}", count(q.fast))
+                                } else if known {
+                                    "고속 (준비 중)".to_string()
+                                } else {
+                                    "고속 (확인 중…)".to_string()
+                                };
                                 ui.radio_value(&mut spd, "fast".to_string(), label);
                             });
                         });
-                        if !q.fast_available && spd == "fast" {
+                        if !known {
+                            if let Some(e) = &self.quota_err {
+                                ui.label(RichText::new(format!("   {} · 10초 뒤 다시 확인해요", e)).size(12.0).color(p.muted));
+                            }
+                        }
+                        // 아직 못 받았을 땐 저장된 '고속'을 지우지 않는다 (예전엔 받기 전에 저속으로 바꿔 저장해 버림)
+                        if known && !q.fast_available && spd == "fast" {
                             spd = "slow".into();
                         }
                         if spd != before {
