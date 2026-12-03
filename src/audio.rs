@@ -1254,6 +1254,25 @@ pub fn level_key(p: &Part) -> &'static str {
 /// 원곡에서 나눈 소리마다의 크기에 맞춰 음 세기를 정한다: 가장 큰 파트의 큰 구간이 127(v15),
 /// 크기 비율의 제곱근(들리는 크기)으로 낮추고, 너무 작아도 v6 아래로는 안 내린다. 곡 흐름(조용한·큰 구간)도 따라간다.
 /// to_orig: 지금 음 시각 → 원음 시각
+/// 나눈 소리가 사실상 없는 구간(그 갈래 큰 구간보다 34dB 넘게 작음)에서 나온 베이스 음을 뺀다. 뺀 음 수.
+/// 12-03 제보 I8d4VQEeCV4: 베이스가 없는 도입부(베이스 갈래 -74dB, 본곡 -18dB)에 새어 든 소리로 F2 등 엉뚱한 음 6개가
+/// 생기고, apply_levels 의 가장 작은 세기(51)로 그대로 들렸다. 갈래 자신의 크기 흐름이 있을 때만 (전체 소리로 대신하면 그대로 둠)
+pub fn drop_silent_bass(parts: &mut [Part], envs: &[(&str, Env)], to_orig: &dyn Fn(f64) -> f64) -> usize {
+    const FLOOR: f32 = 0.02;
+    let Some(env) = envs.iter().find(|(n, _)| *n == "bass").map(|(_, e)| e) else { return 0 };
+    let loud = env.loud();
+    if loud <= 0.0 {
+        return 0;
+    }
+    let mut n = 0;
+    for p in parts.iter_mut().filter(|p| !p.drum && level_key(p) == "bass") {
+        let before = p.notes.len();
+        p.notes.retain(|x| env.at(to_orig(x.start)) >= loud * FLOOR);
+        n += before - p.notes.len();
+    }
+    n
+}
+
 pub fn apply_levels(parts: &mut [Part], envs: &[(&str, Env)], to_orig: &dyn Fn(f64) -> f64) {
     let find = |k: &str| envs.iter().find(|(n, _)| *n == k).map(|(_, e)| e).or_else(|| envs.iter().find(|(n, _)| *n == "all").map(|(_, e)| e));
     let reference = parts.iter().filter_map(|p| find(level_key(p))).map(|e| e.loud()).fold(0.0f32, f32::max);

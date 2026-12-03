@@ -11,7 +11,9 @@ use serde_json::{json, Map, Value};
 
 use crate::config;
 
-pub const FIXED_MODEL: &str = "claude-haiku-5-5";
+// 모델·추론 강도는 중계 서버(mabimml_ai.py MODEL·EFFORT)가 정한다. 앱은 relay_body 에서 model·output_config 를 보내지 않으므로
+// 아래 두 값은 build_request 모양(시험·기록)용으로 서버와 같게 둔다. 2026-12-03 남븝님 "소넷으로, 중간 추론으로"
+pub const FIXED_MODEL: &str = "claude-sonnet-5-5";
 pub const FIXED_EFFORT: &str = "medium";
 pub const CFG_RELAY: &str = "ai_relay_url";
 
@@ -365,7 +367,7 @@ pub fn read_relay_answer(answer: &Value) -> Result<Value, AIError> {
 /// 중계 서버로 묻고 모델의 JSON 답을 돌려준다. 오류는 한국어 AIError. (앱에는 키가 없다)
 pub fn ask_relay(params: &Value, version: &str, url: &str) -> Result<Value, AIError> {
     let tls = native_tls::TlsConnector::new().ok().map(std::sync::Arc::new);
-    // 소넷·추론 높음은 답이 오래 걸릴 수 있어 넉넉히 기다린다 (중계 서버 쪽 시간 제한도 이보다 길어야 한다)
+    // 소넷(추론 중간)도 답이 오래 걸릴 수 있어 넉넉히 기다린다 (중계 서버 쪽 시간 제한도 이보다 길어야 한다)
     let mut b = ureq::AgentBuilder::new().timeout(Duration::from_secs(300));
     if let Some(t) = tls {
         b = b.tls_connector(t);

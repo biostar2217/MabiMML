@@ -252,6 +252,36 @@ pub fn b64_decode(s: &str) -> Result<Vec<u8>, String> {
     Ok(out)
 }
 
+/// 서버 결과의 박자표 가운데 가장 길게(16분 칸 수) 쓰인 것과, 그 박자표가 처음 나온 칸
+fn meter_by_span(ev: &[&Value]) -> Option<((usize, usize), f64)> {
+    let mut marks: Vec<(f64, (usize, usize))> = Vec::new();
+    let mut end = f64::NEG_INFINITY;
+    for e in ev {
+        let Some(sb) = e.get("global_subbeat").and_then(|v| v.as_f64()) else { continue };
+        end = end.max(sb);
+        let Some(m) = e.get("values").and_then(|v| v.get("rhythm")).and_then(|r| r.get("meter")).and_then(|m| m.as_array()) else { continue };
+        if let (Some(n), Some(d)) = (m.first().and_then(|v| v.as_u64()), m.get(1).and_then(|v| v.as_u64())) {
+            marks.push((sb, (n as usize, d as usize)));
+        }
+    }
+    marks.sort_by(|a, b| a.0.total_cmp(&b.0));
+    // (박자표, 쓰인 칸 수, 처음 나온 칸) — 같은 길이면 먼저 나온 것
+    let mut tally: Vec<((usize, usize), f64, f64)> = Vec::new();
+    for (i, &(sb, m)) in marks.iter().enumerate() {
+        let next = marks.get(i + 1).map(|x| x.0).unwrap_or(end);
+        let span = (next - sb).max(0.0);
+        match tally.iter_mut().find(|t| t.0 == m) {
+            Some(t) => t.1 += span,
+            None => tally.push((m, span, sb)),
+        }
+    }
+    tally.iter().fold(None::<&((usize, usize), f64, f64)>, |best, t| match best {
+        Some(b) if b.1 >= t.1 => Some(b),
+        _ => Some(t),
+    })
+    .map(|t| (t.0, t.2))
+}
+
 /// 서버 결과의 박 격자: 초 → 16분음표 칸(subbeat, 분기당 4개). 결과 MIDI 는 빠르기를 고정하고
 /// 첫 마디 첫 박이 마디선에 오도록 앞에 여유(lead)를 둔다.
 pub struct Grid {
@@ -286,14 +316,15 @@ impl Grid {
         }
         // 박자표와 첫 마디 첫 박: rhythm 값의 meter, eighth_position(마디 안 8분 자리, 0 = 마디 첫 박)
         let rhythm = |e: &&Value| e.get("values").and_then(|v| v.get("rhythm")).cloned();
-        let meter = ev.iter().filter_map(rhythm).find_map(|r| {
-            let m = r.get("meter")?.as_array()?;
-            Some((m.first()?.as_u64()? as usize, m.get(1)?.as_u64()? as usize))
-        });
-        let beats_per_bar = match meter {
+        // 서버는 곡 머리(앞 무음·못갖춘마디)에 짧은 박자표(3/8·5/8·7/8 등)를 먼저 적고 곧 본 박자표로 바꾸는 일이 많다.
+        // 첫 박자표만 보면 3/4 곡이 4/4 가 된다 (12-03 제보 I8d4VQEeCV4: 앞 3초 무음에 5/8, 나머지 전부 3/4)
+        // → 박자표마다 이어진 칸 수를 더해 가장 길게 쓰인 것으로 정하고, 마디 첫 박도 그 박자표가 시작된 뒤에서 찾는다
+        let meter = meter_by_span(&ev);
+        let beats_per_bar = match meter.map(|m| m.0) {
             Some((n, 4)) if (2..=7).contains(&n) => n,
             _ => 4,
         };
+        let meter_from = meter.map(|m| m.1).unwrap_or(f64::NEG_INFINITY);
         let bar = beats_per_bar as f64 * SB_PER_Q;
         // 8분 자리가 0 으로 돌아온 칸 = 마디 첫 박. 그 칸이 마디선(bar 의 배수)에 오게 lead 를 고른다
         let mut downbeat = None;
@@ -301,7 +332,7 @@ impl Grid {
         for e in &ev {
             let (Some(r), Some(sb)) = (rhythm(e), e.get("global_subbeat").and_then(|v| v.as_f64())) else { continue };
             let Some(pos) = r.get("eighth_position").and_then(|v| v.as_u64()) else { continue };
-            if pos == 0 && prev_pos.is_some_and(|p| p > 0) {
+            if pos == 0 && prev_pos.is_some_and(|p| p > 0) && sb >= meter_from - 1e-9 {
                 downbeat = Some(sb);
                 break;
             }
@@ -1159,6 +1190,13 @@ fn band_tracks(
         }
     }
     if let Some(envs) = &band_envs {
+        // 원곡 베이스를 쓴 경우만: 베이스가 쉬는 구간(도입부 등)에 새어 든 소리로 생긴 음을 뺀다
+        if have_bass {
+            let n = crate::audio::drop_silent_bass(&mut out, envs, &|t| grid.to_time(t));
+            if n > 0 {
+                say(&format!("베이스: 원곡 베이스가 쉬는 구간의 음 {}개 뺌", n));
+            }
+        }
         crate::audio::apply_levels(&mut out, envs, &|t| grid.to_time(t));
     }
     lift_melody(&mut out);
@@ -1541,6 +1579,13 @@ pub fn transcribe_ost(path: &str, prog: Option<&Arc<Progress>>, log: Log) -> Res
         let mut envs = l.band.envs.clone();
         envs.retain(|(k, _)| *k != "vocal");
         envs.push(("vocal", l.poly_env.clone()));
+        // 원곡 베이스를 쓴 경우만: 베이스가 쉬는 구간(도입부 등)에 새어 든 소리로 생긴 음을 뺀다
+        if have_bass {
+            let n = crate::audio::drop_silent_bass(&mut out, &envs, &|t| grid.to_time(t));
+            if n > 0 {
+                say(&format!("베이스: 원곡 베이스가 쉬는 구간의 음 {}개 뺌", n));
+            }
+        }
         crate::audio::apply_levels(&mut out, &envs, &|t| grid.to_time(t));
     }
     lift_melody(&mut out);
@@ -1715,7 +1760,122 @@ fn beat_grid(g: Grid, beats: Option<&crate::audio::Beats>, onsets: &[(f64, f64)]
 }
 
 /// keep_meter: 서버 박자표를 그대로 씀 (기존 고품질 두 방식)
+/// Beat This! 박으로 고친 뒤(또는 못 고쳤으면 서버 박), 곡 전체가 한 빠르기로 고르게 가는 곡이면 고른 박 격자가 더 잘 맞는지 본다 (steady_grid)
 fn beat_grid_with(g: Grid, beats: Option<&crate::audio::Beats>, onsets: &[(f64, f64)], margin: f64, keep_meter: bool, log: Log) -> Grid {
+    let g = beat_this_grid(g, beats, onsets, margin, keep_meter, log);
+    match steady_grid(&g, onsets) {
+        Some((sg, exact, (cs, cg))) => {
+            if let Some(l) = log {
+                l(&format!("박: 곡 전체가 고른 빠르기 {:.1} 로 원곡 타격에 더 잘 맞아 그 박으로 맞춤 (16분 맞음 {:.2} → {:.2}, 앞 박 빠르기 {})", exact, cg, cs, g.bpm));
+            }
+            sg
+        }
+        None => g,
+    }
+}
+
+/// 16분 칸에 원곡 타격이 모이는 정도 (세기 가중 합성 벡터 길이, 0~1)
+fn coherence16(g: &Grid, on: &[(f64, f64)]) -> f64 {
+    let (mut s, mut c, mut w) = (0.0f64, 0.0f64, 0.0f64);
+    for &(t, v) in on {
+        let a = g.to_sb(t) * std::f64::consts::TAU;
+        s += v * a.sin();
+        c += v * a.cos();
+        w += v;
+    }
+    if w <= 0.0 { 0.0 } else { (s * s + c * c).sqrt() / w }
+}
+
+/// 곡 전체를 한 빠르기로 고르게 나눈 박 격자 (서버 박이 곡 중간부터 흔들릴 때).
+/// 12-03 제보 I8d4VQEeCV4: 서버 빠르기 값은 120, 서버 박은 앞 50초 111 이다가 뒤로 118~131 로 흔들림(실제 곡은 111 고정) →
+/// 7% 빨리 연주되고 뒤쪽 음이 칸에서 밀림. Beat This! 박도 엇박 많은 곡이라 111↔220 으로 흔들려(고르지 않음) 못 씀.
+/// 서버 박의 평균 빠르기 ±15% 에서 원곡 타격이 16분 칸에 가장 잘 모이는 빠르기·자리를 찾고,
+/// 곡 전체 모임이 지금 격자보다 0.15 넘게 높고(0.5 이상), 20초 구간의 3/4 이상에서 지금 격자보다 못하지 않을 때만 쓴다
+/// (루바토·중간에 빠르기가 바뀌는 곡은 그대로). 박자표는 그대로, 마디선은 지금 격자의 마디선과 가장 많이 맞는 자리.
+/// 돌려줌: (격자, 찾은 빠르기, (고른 격자 모임, 지금 격자 모임))
+fn steady_grid(g: &Grid, on: &[(f64, f64)]) -> Option<(Grid, f64, (f64, f64))> {
+    if on.len() < 64 {
+        return None;
+    }
+    let (t_first, t_last) = (g.pts.first()?.0, g.pts.last()?.0);
+    let (sb_first, sb_last) = (g.pts.first()?.1, g.pts.last()?.1);
+    if t_last - t_first < 20.0 || sb_last <= sb_first {
+        return None;
+    }
+    let mean_bpm = (sb_last - sb_first) / (t_last - t_first) * 60.0 / SB_PER_Q;
+    let tw: f64 = on.iter().map(|o| o.1).sum();
+    if !(mean_bpm.is_finite() && tw > 0.0) {
+        return None;
+    }
+    // 빠르기 찾기: 0.01 BPM 간격 (150초 곡에서 16분 칸 0.1 안쪽 밀림)
+    let (lo, hi) = ((mean_bpm * 0.85).max(30.0), (mean_bpm * 1.15).min(300.0));
+    let mut best = (0.0f64, 0.0f64, 0.0f64); // (모임, 빠르기, 자리)
+    let mut bpm = lo;
+    while bpm <= hi {
+        let k = bpm / 60.0 * SB_PER_Q;
+        let (mut s, mut c) = (0.0f64, 0.0f64);
+        for &(t, v) in on {
+            let a = t * k * std::f64::consts::TAU;
+            s += v * a.sin();
+            c += v * a.cos();
+        }
+        let m = (s * s + c * c).sqrt() / tw;
+        if m > best.0 {
+            best = (m, bpm, s.atan2(c) / std::f64::consts::TAU);
+        }
+        bpm += 0.01;
+    }
+    let (cs, exact, ph) = best;
+    // 찾는 범위 끝에 걸리면 진짜 빠르기는 범위 밖일 수 있으니 쓰지 않음
+    if exact - lo < 0.05 || hi - exact < 0.05 {
+        return None;
+    }
+    let k = exact / 60.0 * SB_PER_Q;
+    let t_end = t_last.max(on.last().map(|o| o.0).unwrap_or(0.0)) + 10.0;
+    let mut sg = Grid { pts: vec![(0.0, -ph), (t_end, t_end * k - ph)], bpm: exact.round().clamp(30.0, 300.0), lead: 0.0, beats_per_bar: g.beats_per_bar };
+    let cg = coherence16(g, on);
+    if !(cs >= 0.5 && cs > cg + 0.15) {
+        return None;
+    }
+    // 20초 구간마다: 타격 16개 넘는 구간의 3/4 이상에서 고른 격자가 지금 격자보다 못하지 않아야
+    let (mut ok, mut all) = (0usize, 0usize);
+    let mut a = 0.0;
+    while a < t_end {
+        let w: Vec<(f64, f64)> = on.iter().copied().filter(|o| o.0 >= a && o.0 < a + 20.0).collect();
+        if w.len() >= 16 {
+            all += 1;
+            if coherence16(&sg, &w) >= coherence16(g, &w) - 0.05 {
+                ok += 1;
+            }
+        }
+        a += 20.0;
+    }
+    if all == 0 || ok * 4 < all * 3 {
+        return None;
+    }
+    // 마디선: 지금 격자의 마디선 시각들이 고른 격자에서 가장 많이 떨어지는 마디 안 자리
+    let bar = (g.beats_per_bar as f64 * SB_PER_Q) as usize;
+    let mut votes = vec![0usize; bar];
+    let mut j = 0usize;
+    loop {
+        let t = g.to_time(j as f64 * g.bar());
+        if t > t_last || j > 100_000 {
+            break;
+        }
+        if t >= t_first {
+            votes[(sg.to_sb(t).round() as i64).rem_euclid(bar as i64) as usize] += 1;
+        }
+        j += 1;
+    }
+    let r = (0..bar).max_by_key(|i| (votes[*i], std::cmp::Reverse(*i))).unwrap_or(0) as f64;
+    let l = bar as f64 - r;
+    sg.lead = if l < 1.0 { bar as f64 } else { l };
+    sg.keep_intro();
+    Some((sg, exact, (cs, cg)))
+}
+
+/// Beat This! 박 격자로 바꿀지 (예전 beat_grid_with)
+fn beat_this_grid(g: Grid, beats: Option<&crate::audio::Beats>, onsets: &[(f64, f64)], margin: f64, keep_meter: bool, log: Log) -> Grid {
     let say = |m: &str| {
         if let Some(l) = log {
             l(m);
@@ -1862,6 +2022,91 @@ mod tests {
         assert!((parts[0].notes[0].start - 2.0).abs() < 1e-6, "{}", parts[0].notes[0].start);
         assert_eq!(parts[1].notes.len(), 1);
     }
+    #[test]
+    fn meter_from_longest_span() {
+        // 12-03 제보 I8d4VQEeCV4 모양: 앞 무음에 5/8 (칸 0~10), 나머지 3/4 (마디 12칸). 첫 박자표가 아니라 3/4 로
+        let rh = |sb: f64, pos: u64, meter: Option<[u64; 2]>| {
+            let mut r = json!({"eighth_position": pos});
+            if let Some(m) = meter {
+                r["meter"] = json!(m);
+            }
+            json!({"time": sb * 0.135, "global_subbeat": sb, "values": {"rhythm": r}})
+        };
+        let mut ev = vec![rh(0.0, 0, Some([5, 8])), rh(2.0, 1, None), rh(4.0, 2, None), rh(6.0, 3, None), rh(8.0, 4, None), rh(10.0, 0, Some([3, 4]))];
+        for k in 0..40 {
+            let s = 10.0 + 2.0 * (k + 1) as f64;
+            ev.push(rh(s, ((k + 1) % 6) as u64, None));
+        }
+        let g = Grid::from_result(&json!({"bpm": 111, "events": ev})).unwrap();
+        assert_eq!(g.beats_per_bar, 3);
+        // 칸 22(3/4 의 둘째 마디 첫 박)가 마디선에
+        assert_eq!((22.0 + g.lead).rem_euclid(12.0), 0.0, "lead {}", g.lead);
+        // 4/4 곡 머리에 3/8 이 잠깐 붙은 경우(던바튼·커비)는 그대로 4/4
+        let mut ev2 = vec![rh(0.0, 0, Some([3, 8])), rh(2.0, 1, None), rh(4.0, 2, None), rh(6.0, 0, Some([4, 4]))];
+        for k in 0..40 {
+            ev2.push(rh(6.0 + 2.0 * (k + 1) as f64, ((k + 1) % 8) as u64, None));
+        }
+        assert_eq!(Grid::from_result(&json!({"bpm": 120, "events": ev2})).unwrap().beats_per_bar, 4);
+    }
+
+    #[test]
+    fn steady_grid_fixes_drifting_server_beats() {
+        // 실제 곡: 111 BPM 고정, 16분 칸에 타격 (엇박 섞음). 서버 박: 앞 50초는 111, 뒤로는 125 로 잘못 흔들림
+        let q = 60.0 / 111.0 / 4.0;
+        let on: Vec<(f64, f64)> = (0..1100).filter(|i| i % 3 != 1).map(|i| (3.0 + i as f64 * q, if i % 4 == 0 { 1.0 } else { 0.5 })).collect();
+        let mut pts = vec![];
+        let mut sb = 0.0;
+        let mut t = 0.0;
+        while t < 150.0 {
+            pts.push((t, sb));
+            let bpm = if t < 50.0 { 111.0 } else { 125.0 };
+            t += 0.5;
+            sb += 0.5 * bpm / 15.0;
+        }
+        let g = Grid { pts, bpm: 120.0, lead: 4.0, beats_per_bar: 3 };
+        let (sg, exact, (cs, cg)) = steady_grid(&g, &on).expect("고른 격자를 써야 함");
+        assert!((exact - 111.0).abs() < 0.05, "{}", exact);
+        assert_eq!(sg.bpm, 111.0);
+        assert_eq!(sg.beats_per_bar, 3);
+        assert!(cs > 0.9 && cg < cs - 0.15, "{} {}", cs, cg);
+        // 서버 박이 맞는 곡(같은 111 고정)은 그대로
+        let good = Grid { pts: vec![(0.0, 0.0), (150.0, 150.0 * 111.0 / 15.0)], bpm: 111.0, lead: 4.0, beats_per_bar: 4 };
+        assert!(steady_grid(&good, &on).is_none());
+        // 중간에 실제로 빠르기가 바뀌는 곡(앞 111, 뒤 125)에서 서버 박이 그걸 따라가면 그대로
+        let mut on2: Vec<(f64, f64)> = Vec::new();
+        let mut t = 3.0;
+        while t < 150.0 {
+            on2.push((t, 1.0));
+            t += 60.0 / if t < 75.0 { 111.0 } else { 125.0 } / 4.0;
+        }
+        let mut pts2 = vec![];
+        let (mut t, mut sb) = (0.0, 0.0);
+        while t < 151.0 {
+            pts2.push((t, sb));
+            sb += 0.25 * (if t < 75.0 { 111.0 } else { 125.0 }) / 15.0;
+            t += 0.25;
+        }
+        let follow = Grid { pts: pts2, bpm: 118.0, lead: 4.0, beats_per_bar: 4 };
+        assert!(steady_grid(&follow, &on2).is_none());
+    }
+
+    #[test]
+    fn silent_bass_dropped() {
+        // 베이스 갈래: 앞 10초 거의 무음(-60dB), 뒤 10초 큼. 앞쪽 음만 빠지고 멜로디는 그대로
+        let sr = 1000u32;
+        let x: Vec<f32> = (0..20 * sr).map(|i| if i < 10 * sr { 0.0001 } else { 0.1 } * if i % 2 == 0 { 1.0 } else { -1.0 }).collect();
+        let env = crate::audio::Env::of(&x, sr);
+        let n = |s: f64| ANote { start: s, end: s + 0.5, pitch: 40, vel: 90 };
+        let mut parts = vec![
+            Part { name: "Melody (flute)".into(), notes: vec![n(1.0), n(15.0)], ..Default::default() },
+            Part { name: "Bass".into(), notes: vec![n(1.0), n(3.0), n(15.0), n(18.0)], ..Default::default() },
+        ];
+        let dropped = crate::audio::drop_silent_bass(&mut parts, &[("bass", env)], &|t| t);
+        assert_eq!(dropped, 2);
+        assert_eq!(parts[0].notes.len(), 2);
+        assert_eq!(parts[1].notes.iter().map(|n| n.start).collect::<Vec<_>>(), vec![15.0, 18.0]);
+    }
+
     fn grid120() -> Grid {
         // 120 BPM, 16분 칸 = 0.125초, 첫 마디 첫 박 0초
         Grid { pts: vec![(0.0, 0.0), (100.0, 800.0)], bpm: 120.0, lead: 16.0, beats_per_bar: 4 }
