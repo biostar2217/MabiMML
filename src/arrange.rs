@@ -315,7 +315,7 @@ pub fn raise_low_phrases(notes: &[Note]) -> (Vec<Note>, Vec<f64>) {
     let mut moved = Vec::new();
     let mut phrase: Vec<usize> = Vec::new();
     let mut last_end = f64::NEG_INFINITY;
-    let mut flush = |ph: &mut Vec<usize>, out: &mut Vec<Note>, moved: &mut Vec<f64>| {
+    let flush = |ph: &mut Vec<usize>, out: &mut Vec<Note>, moved: &mut Vec<f64>| {
         if let Some(low) = ph.iter().map(|i| out[*i].pitch).min() {
             if low < LOW_LIMIT {
                 let mut k = 0;
