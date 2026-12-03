@@ -15,7 +15,7 @@ use crate::config;
 use crate::feedback;
 use crate::notices;
 use crate::convert::{
-    convert_song, load_song, preview_program, will_recognize, write_preview, write_split, ConvError, ConvResult, LoadOpts,
+    convert_song, load_song, preview_program, will_recognize, write_song_preview, write_split, ConvError, ConvResult, LoadOpts,
     Options, Score, INSTRUMENTS, INSTRUMENT_DEFAULT, PART_NAMES,
 };
 use crate::mml_edit;
@@ -2539,7 +2539,7 @@ impl App {
         let name = format!("{}{}_mml.mid", stem(&self.path), tail);
         if let Some(p) = rfd::FileDialog::new().set_title(format!("미리듣기 MIDI 저장 ({})", label)).add_filter("MIDI", &["mid"]).set_file_name(&name).save_file() {
             let shift = self.result.as_ref().unwrap().sound_shift;
-            match write_preview(&scores, &p.to_string_lossy(), shift, self.preview_prog(), false) {
+            match write_song_preview(&scores, &p.to_string_lossy(), shift, self.preview_prog(), false, self.song.as_ref()) {
                 Ok(skipped) => {
                     self.status = format!("{} 미리듣기 MIDI를 저장했습니다{}", label, if skipped > 0 { format!(" · 범위 밖 음 {}개는 건너뜀", skipped) } else { String::new() })
                 }
