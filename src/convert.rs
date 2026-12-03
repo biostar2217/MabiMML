@@ -832,8 +832,11 @@ pub fn arrange_players(song: &Song, opts: &Options, players: usize, warnings: &m
         let v: Vec<Note> = qmap[&i].iter().map(|n| n.with_pitch(fold_pitch(n.pitch + opts.transpose + offset))).collect();
         qmap.insert(i, v);
         if opts.low_limit && range.is_none() {
-            // 음원 채보는 프레이즈째 (음 하나씩 접으면 지그재그), 그 밖은 예전처럼 음 하나씩
-            let (lowered, moved) = if song.source == SOURCE_AUDIO { crate::arrange::raise_low_phrases(&qmap[&i]) } else { raise_low_notes(&qmap[&i]) };
+            // 음원 채보의 멜로디 줄은 프레이즈째 (음 하나씩 접으면 지그재그). 베이스·화음 줄은 통째로 올리면 멜로디 위로
+            // 올라가므로 예전처럼 음 하나씩 (12-03 시험: 노래 방식 기타리스트에서 반주가 멜로디 위로 15→57%)
+            let name = tracks[i].name.to_lowercase();
+            let melody_line = ["melody", "vocal", "lead"].iter().any(|k| name.starts_with(k));
+            let (lowered, moved) = if song.source == SOURCE_AUDIO && melody_line { crate::arrange::raise_low_phrases(&qmap[&i]) } else { raise_low_notes(&qmap[&i]) };
             raised.extend(moved);
             if lift {
                 qmap.insert(i, lowered);
