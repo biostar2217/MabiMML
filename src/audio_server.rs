@@ -1105,13 +1105,18 @@ pub fn transcribe_band(path: &str, prog: Option<&Arc<Progress>>, log: Log) -> Re
     // 박 찾기와 반주 나누기는 따로: 한쪽이 실패해도 다른 쪽 결과는 쓴다
     let (server, local) = with_local(path, prog, log, true, "베이스·드럼 나누는 중 (내 PC)", |p, lp, l| {
         // 같은 곡으로 편곡 후보를 다시 만들 때는 나누기를 다시 하지 않는다
-        crate::audio_play::memo("band", p, || {
-            let beats = crate::audio::local_beats(p, lp, l);
-            if lp.is_some_and(|x| x.is_cancelled()) {
-                return Err("취소했습니다".to_string());
-            }
-            Ok((crate::audio::band_backing(p, lp, l), beats.ok()))
-        })
+        crate::audio_play::memo_if(
+            "band",
+            p,
+            || {
+                let beats = crate::audio::local_beats(p, lp, l);
+                if lp.is_some_and(|x| x.is_cancelled()) {
+                    return Err("취소했습니다".to_string());
+                }
+                Ok((crate::audio::band_backing(p, lp, l), beats.ok()))
+            },
+            |r| r.0.is_ok(),
+        )
     });
     cancelled(prog)?;
     let res = server?;

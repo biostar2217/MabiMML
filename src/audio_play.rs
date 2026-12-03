@@ -85,6 +85,11 @@ fn memo_key(kind: &str, path: &str) -> String {
 
 /// 같은 음원으로 편곡 후보를 다시 만들 때 내 PC 분석(박 찾기·소리 나누기)을 다시 하지 않게 최근 결과를 기억한다 (성공한 것만, 최근 4개)
 pub fn memo<T: Clone + Send + Sync + 'static>(kind: &str, path: &str, f: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
+    memo_if(kind, path, f, |_| true)
+}
+
+/// memo 와 같고, keep 이 참인 결과만 기억한다 (안쪽 일부가 실패한 결과는 다음에 다시 해 보게)
+pub fn memo_if<T: Clone + Send + Sync + 'static>(kind: &str, path: &str, f: impl FnOnce() -> Result<T, String>, keep: impl Fn(&T) -> bool) -> Result<T, String> {
     let key = memo_key(kind, path);
     if let Ok(m) = MEMO.lock() {
         if let Some((_, v)) = m.iter().find(|(k, _)| *k == key) {
@@ -94,6 +99,9 @@ pub fn memo<T: Clone + Send + Sync + 'static>(kind: &str, path: &str, f: impl Fn
         }
     }
     let v = f()?;
+    if !keep(&v) {
+        return Ok(v);
+    }
     if let Ok(mut m) = MEMO.lock() {
         m.retain(|(k, _)| *k != key);
         m.push((key, Arc::new(v.clone())));
@@ -248,6 +256,17 @@ fn clashes(p: u8, melody: &[ANote], a: f64, b: f64) -> bool {
     })
 }
 
+/// [a,b) 에서 반주 음 p 가 처음 부딪히는 멜로디 음의 시작 (안 부딪히면 b). a 에서 이미 부딪히면 a
+fn clash_free_until(p: u8, melody: &[ANote], a: f64, b: f64) -> f64 {
+    let mut cut = b;
+    for m in melody_over(melody, a, b) {
+        if clashes(p, std::slice::from_ref(m), a, b) {
+            cut = cut.min(m.start.max(a));
+        }
+    }
+    cut
+}
+
 /// 반주가 올라갈 수 있는 맨 위 음: 그때(없으면 앞뒤 한 마디) 멜로디의 가장 낮은 음보다 3반음 아래, 멜로디가 없으면 72(C5)
 fn ceiling(melody: &[ANote], a: f64, b: f64, bar: f64) -> i32 {
     let low = melody_over(melody, a, b).map(|m| m.pitch).min().or_else(|| melody_over(melody, a - bar, b + bar).map(|m| m.pitch).min());
@@ -335,6 +354,9 @@ pub fn arrange_lines(chords: &[ANote], melody: &[ANote], grid: &Grid, groove: Op
             order.sort_by_key(|i| i.abs_diff(want));
             if let Some(&i) = order.iter().find(|i| !clashes(v[**i], melody, t, e)) {
                 harm.push(ANote { start: t, end: e, pitch: v[i], vel: sp.vel });
+            } else if let Some((p, cut)) = order.iter().map(|i| (v[*i], clash_free_until(v[*i], melody, t, e))).filter(|(_, c)| *c >= t + q * 2.0 - 1e-6).max_by(|a, b| a.1.total_cmp(&b.1)) {
+                // 치는 동안 멜로디가 코드 음을 지나가면 통째로 빼지 않고, 처음 부딪히는 멜로디 음 앞에서 끊는다 (8분 이상 남을 때)
+                harm.push(ANote { start: t, end: cut, pitch: p, vel: sp.vel });
             }
         }
         for (k, &t) in bt.iter().enumerate() {
@@ -346,7 +368,20 @@ pub fn arrange_lines(chords: &[ANote], melody: &[ANote], grid: &Grid, groove: Op
             // 같은 코드 안 두 번째 자리부터는 5음 (코드에 있을 때), 아니면 근음 그대로
             let same = k > 0 && span_at(&spans, bt[k - 1]).is_some_and(|p| (p.start - sp.start).abs() < 1e-9);
             let fifth = (sp.bass + 7) % 12;
-            let pc = if same && k % 2 == 1 && sp.pcs.contains(&fifth) { fifth } else { sp.bass };
+            let first = if same && k % 2 == 1 && sp.pcs.contains(&fifth) { fifth } else { sp.bass };
+            // 멜로디와 반음·장7도(옥타브 무시)로 부딪히면 다른 코드 음 (근음 → 5음 → 나머지), 다 부딪히면 처음 것
+            let bad = |pc: u8| {
+                melody_over(melody, t, e).any(|m| {
+                    let d = (m.pitch as i32 - pc as i32).rem_euclid(12);
+                    d == 1 || d == 11
+                })
+            };
+            let mut cands = vec![first, sp.bass];
+            if sp.pcs.contains(&fifth) {
+                cands.push(fifth);
+            }
+            cands.extend(sp.pcs.iter().copied());
+            let pc = cands.iter().copied().find(|c| !bad(*c)).unwrap_or(first);
             bass.push(ANote { start: t, end: e, pitch: bass_pitch(pc), vel: sp.vel });
         }
     }
@@ -360,9 +395,20 @@ pub fn arrange_block(chords: &[ANote], melody: &[ANote], grid: &Grid, groove: Op
     let bpb = grid.beats_per_bar.max(1);
     let bs = bpb * 4;
     let spans = chord_spans(chords, q);
-    let (hpos, _) = strike_plan(if style == Style::Full { Style::Groove } else { style }, bpb, groove);
-    // 블록 화음은 원곡 리듬이어도 마디 첫 자리 + 틀의 강한 자리 몇 개만 (너무 촘촘하면 시끄러움)
-    let hpos: Vec<usize> = if style == Style::Clean { vec![0] } else { hpos.into_iter().take(4).collect() };
+    // 블록 화음: 깔끔하게 = 마디 첫 박, 원곡 리듬 = 틀의 강한 자리 네 곳까지, 풍성하게 = 박마다 + 틀
+    let hpos: Vec<usize> = match style {
+        Style::Clean => vec![0],
+        Style::Groove => strike_plan(Style::Groove, bpb, groove).0.into_iter().take(4).collect(),
+        Style::Full => {
+            let mut v = beat_slots(bpb, 1);
+            if let Some(g) = groove {
+                v.extend(g.iter().copied());
+            }
+            v.sort();
+            v.dedup();
+            v
+        }
+    };
     let end = spans.last().map(|s| s.end).unwrap_or(0.0);
     let nbars = (end / bar).ceil().max(0.0) as i64;
     let mut out = Vec::new();
@@ -433,13 +479,33 @@ pub fn place_melody(melody: &mut [ANote], q: f64, lo: u8, hi: u8) -> (i32, usize
         v < lo as i32 || v > hi as i32
     }).count();
     let mut moved = 0;
-    for ph in &phrases {
+    for pi in 0..phrases.len() {
+        let ph = &phrases[pi];
         let ps: Vec<u8> = ph.iter().map(|i| melody[*i].pitch).collect();
         let base = out_of(&ps, 0);
         if base == 0 {
             continue;
         }
-        let best = [12, -12].into_iter().map(|k| (out_of(&ps, k), k)).min_by_key(|x| x.0);
+        // 앞뒤 프레이즈와 잇는 음정이 새로 9반음 넘게 벌어지면 벌점 (반음 하행이 11반음 상행이 되는 것 등)
+        let first = melody[ph[0]].pitch as i32;
+        let last = melody[*ph.last().unwrap()].pitch as i32;
+        let prev = pi.checked_sub(1).map(|j| melody[*phrases[j].last().unwrap()].pitch as i32);
+        let next = phrases.get(pi + 1).map(|p| melody[p[0]].pitch as i32);
+        let jumps = |k: i32| {
+            let mut c = 0;
+            if let Some(p) = prev {
+                if (first + k - p).abs() > 9 && (first - p).abs() <= 9 {
+                    c += 1;
+                }
+            }
+            if let Some(n) = next {
+                if (n - last - k).abs() > 9 && (n - last).abs() <= 9 {
+                    c += 1;
+                }
+            }
+            c
+        };
+        let best = [12, -12].into_iter().map(|k| (out_of(&ps, k) + 2 * jumps(k), k)).min_by_key(|x| x.0);
         if let Some((c, k)) = best {
             if c < base {
                 for i in ph {
@@ -505,7 +571,8 @@ pub fn tidy_melody(melody: &mut Vec<ANote>, chords: &[ANote], q: f64) -> (usize,
     for i in 1..melody.len() - 1 {
         let (a, b, c) = (melody[i - 1].pitch as i32, melody[i].pitch as i32, melody[i + 1].pitch as i32);
         let short = melody[i].end - melody[i].start <= q * 2.0 + 1e-6;
-        if short && (b - a).abs() >= 10 && (b - c).abs() >= 10 && (a - c).abs() <= 4 {
+        let near = melody[i].start - melody[i - 1].end <= q * 0.5 + 1e-6 && melody[i + 1].start - melody[i].end <= q * 0.5 + 1e-6;
+        if short && near && (b - a).abs() >= 10 && (b - c).abs() >= 10 && (a - c).abs() <= 4 {
             let k = if b > a { -12 } else { 12 };
             melody[i].pitch = (b + k).clamp(0, 127) as u8;
             folded += 1;
@@ -517,8 +584,8 @@ pub fn tidy_melody(melody: &mut Vec<ANote>, chords: &[ANote], q: f64) -> (usize,
         let dur = n.end - n.start;
         let gap_before = if i > 0 { n.start - melody[i - 1].end } else { f64::INFINITY };
         let gap_after = if i + 1 < melody.len() { melody[i + 1].start - n.end } else { f64::INFINITY };
-        // 외톨이 16분
-        if dur <= q * 1.01 && gap_before >= q * 2.0 - 1e-6 && gap_after >= q * 2.0 - 1e-6 {
+        // 외톨이 16분 (첫 음·끝 음은 그대로)
+        if i > 0 && i + 1 < melody.len() && dur <= q * 1.01 && gap_before >= q * 2.0 - 1e-6 && gap_after >= q * 2.0 - 1e-6 {
             keep[i] = false;
             continue;
         }
@@ -531,7 +598,7 @@ pub fn tidy_melody(melody: &mut Vec<ANote>, chords: &[ANote], q: f64) -> (usize,
             continue;
         }
         let (a, c) = (melody[i - 1].pitch as i32, melody[i + 1].pitch as i32);
-        if (n.pitch as i32 - a).abs() >= 3 && (n.pitch as i32 - c).abs() >= 3 {
+        if (n.pitch as i32 - a).abs() > 3 && (n.pitch as i32 - c).abs() > 3 {
             keep[i] = false;
         }
     }
@@ -548,6 +615,10 @@ pub fn tidy_melody(melody: &mut Vec<ANote>, chords: &[ANote], q: f64) -> (usize,
                 }
             }
         }
+    }
+    // 너무 많이 지우게 되면(1/10 넘게) 조 판단이 틀린 것으로 보고 빼지 않는다 (옥타브 접기만)
+    if removed * 10 > melody.len().max(20) || out.is_empty() {
+        return (0, folded);
     }
     *melody = out;
     (removed, folded)
@@ -621,7 +692,7 @@ pub fn arrange_checked(chords: &[ANote], melody: &[ANote], grid: &Grid, onsets: 
     let mut style = want;
     loop {
         let (h, b) = arrange_lines(chords, melody, grid, groove.as_deref(), style);
-        let au = audit(melody, &[&h], grid.bar());
+        let au = audit(melody, &[&h, &b], grid.bar());
         say(&format!(
             "자체 검사({}): 반주 {}음, 멜로디 위로 {:.0}%, 반음 부딪힘 {:.0}%, 멜로디 빈 마디 {:.0}%",
             style.label(),
