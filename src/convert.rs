@@ -1903,7 +1903,7 @@ fn generated_drum_track(song: &Song, grid: &BeatGrid, style: &str) -> Option<Tra
 }
 
 /// 곡 화음의 가장 낮은 음을 따라 베이스 합주자 한 사람(멜로디 파트 한 줄)을 만든다.
-/// 기본: 1·3박 2분음표, 풍성하게: 8분음표로 근음과 옥타브를 오가며, 단순하게: 마디마다 온음표.
+/// 기본은 4/4에서 반 마디, 복합박자에서 점4분마다 친다. 풍성하게는 8분마다, 단순하게는 마디마다 친다.
 fn bass_part(song: &Song, opts: &Options, grid: &BeatGrid, tempos: &[(i64, i64)], warnings: &mut Vec<String>) -> Option<Vec<Vec<Note>>> {
     if !opts.auto_bass {
         return None;
@@ -1942,10 +1942,13 @@ fn bass_part(song: &Song, opts: &Options, grid: &BeatGrid, tempos: &[(i64, i64)]
         }
         let (num, den) = sig_at(a);
         let beat = 384.0 / den as f64;
+        let compound = den == 8 && matches!(num, 6 | 9 | 12);
+        let chord_step = beat * if compound { 3.0 } else { 2.0 };
         // 마디를 나누는 단위: 단순하게는 한 마디, 기본은 반 마디(4/4면 2박), 풍성하게는 8분음표
         let step = match style {
             "단순하게" => b - a,
             "풍성하게" => 48.0f64.min(b - a),
+            _ if compound => chord_step,
             _ => {
                 if num % 2 == 0 && num >= 4 { beat * (num / 2) as f64 } else { b - a }
             }
@@ -1954,8 +1957,8 @@ fn bass_part(song: &Song, opts: &Options, grid: &BeatGrid, tempos: &[(i64, i64)]
         let mut k = 0;
         while t < b - 1.0 {
             let e = (t + step).min(b);
-            // 화음은 반 마디마다 다시 본다 (8분음표로 칠 때도 근음은 반 마디 단위)
-            let chord_a = if style == "풍성하게" { a + (((t - a) / (beat * 2.0)).floor() * beat * 2.0) } else { t };
+            // 8분음표로 칠 때도 복합박자의 세 음은 같은 점4분 박에서 근음을 찾는다.
+            let chord_a = if style == "풍성하게" { a + ((t - a) / chord_step).floor() * chord_step } else { t };
             // 음 길이는 64분음표(6유닛) 눈금에 맞춘다 (MML로 적을 수 없는 짧은 길이를 피함)
             let (ts, es) = ((t / 6.0).round() * 6.0, (e / 6.0).round() * 6.0);
             if es - ts < 6.0 {
@@ -1963,8 +1966,9 @@ fn bass_part(song: &Song, opts: &Options, grid: &BeatGrid, tempos: &[(i64, i64)]
                 k += 1;
                 continue;
             }
-            if let Some(mut p) = root_at(chord_a, (chord_a + beat * 2.0).min(b)) {
-                if style == "풍성하게" && k % 4 == 3 {
+            if let Some(mut p) = root_at(chord_a, (chord_a + chord_step).min(b)) {
+                let group = if compound { 3 } else { 4 };
+                if style == "풍성하게" && k % group == group - 1 {
                     p += 12; // 박 뒤에 옥타브 위
                 }
                 line.push(Note::new(ts, es, p, 100.0)); // 볼륨은 한 가지로 (글자 아끼기)
@@ -1984,8 +1988,8 @@ fn bass_part(song: &Song, opts: &Options, grid: &BeatGrid, tempos: &[(i64, i64)]
         "곡 화음의 가장 낮은 음을 따라 베이스 합주자를 자동으로 만들었습니다 ({})",
         match style {
             "풍성하게" => "8분음표로 근음과 옥타브",
-            "단순하게" => "마디마다 온음표",
-            _ => "1·3박 2분음표",
+            "단순하게" => "마디마다 한 음",
+            _ => "박자표에 맞춘 근음",
         }
     ));
     Some(parts)
@@ -2941,6 +2945,10 @@ pub fn write_split(result: &ConvResult, folder: &str, name: &str) -> Res<Vec<Str
 /// shift: 게임에서 실제로 나는 높이로 들려주기 위해 더할 반음. program: 모든 파트에 쓸 GM 악기 번호.
 /// program 이 0보다 작으면 악보마다 적힌 연주 악기(악기별 합주) 소리로, 합주자마다 트랙 하나씩 만든다.
 pub fn preview_midi(scores: &[Score], shift: i64, program: i64, flat_tempo: bool) -> Res<(Vec<u8>, usize)> {
+    preview_midi_with_meter(scores, shift, program, flat_tempo, None)
+}
+
+fn preview_midi_with_meter(scores: &[Score], shift: i64, program: i64, flat_tempo: bool, meter: Option<(u8, u8)>) -> Res<(Vec<u8>, usize)> {
     if program < 0 || scores.iter().any(|s| !s.instrument.is_empty()) {
         let mut players: Vec<i64> = scores.iter().map(|s| s.player).collect();
         players.sort();
@@ -2976,7 +2984,7 @@ pub fn preview_midi(scores: &[Score], shift: i64, program: i64, flat_tempo: bool
         }
         tempos.sort_by(|a, b| a.partial_cmp(b).unwrap());
         let tempos = if tempos.is_empty() { vec![(0.0, 120.0)] } else { tempos };
-        return Ok(crate::midi_io::midi_bytes(&tracks, &tempos, Some(&progs), flat_tempo));
+        return Ok(crate::midi_io::midi_bytes_with_meter(&tracks, &tempos, Some(&progs), flat_tempo, meter));
     }
     let (mut parts, tempos) = scores_to_notes(scores)?;
     if shift != 0 {
@@ -2988,12 +2996,26 @@ pub fn preview_midi(scores: &[Score], shift: i64, program: i64, flat_tempo: bool
     }
     let tempos = if tempos.is_empty() { vec![(0.0, 120.0)] } else { tempos };
     let progs = vec![program; parts.len()];
-    Ok(crate::midi_io::midi_bytes(&parts, &tempos, if program != 0 { Some(&progs) } else { None }, flat_tempo))
+    Ok(crate::midi_io::midi_bytes_with_meter(&parts, &tempos, if program != 0 { Some(&progs) } else { None }, flat_tempo, meter))
 }
 
 /// 미리듣기 MIDI 파일 저장: 앱에서 듣는 것과 같은 바이트(합주자별 악기·드럼 10번 채널)로 쓴다
 pub fn write_preview(scores: &[Score], path: &str, shift: i64, program: i64, flat_tempo: bool) -> Res<usize> {
-    let (bytes, skipped) = preview_midi(scores, shift, program, flat_tempo)?;
+    write_song_preview(scores, path, shift, program, flat_tempo, None)
+}
+
+/// MML은 박자표를 담지 않는다. 원곡의 처음부터 한 박자표이면 구간 자르기·장 나누기 뒤에도 그대로 쓸 수 있다.
+fn uniform_meter(song: &Song) -> Option<(u8, u8)> {
+    let &(start, num, den) = song.timesigs.first()?;
+    if start != 0.0 || song.timesigs.iter().any(|&(_, n, d)| (n, d) != (num, den)) {
+        return None;
+    }
+    let (num, den) = (u8::try_from(num).ok()?, u8::try_from(den).ok()?);
+    (num > 0 && den.is_power_of_two()).then_some((num, den))
+}
+
+pub(crate) fn write_song_preview(scores: &[Score], path: &str, shift: i64, program: i64, flat_tempo: bool, song: Option<&Song>) -> Res<usize> {
+    let (bytes, skipped) = preview_midi_with_meter(scores, shift, program, flat_tempo, song.and_then(uniform_meter))?;
     std::fs::write(path, bytes).map_err(msg)?;
     Ok(skipped)
 }
@@ -3019,6 +3041,64 @@ mod audio_source_tests {
         // 음원 채보 기본값과 같은 격자 32 (곧은 12 유닛, 셋잇단 16 유닛)
         let res = convert_song(&song(source), &Options { grid: 32, ..Options::default() }).unwrap();
         res.parts_notes[0].iter().filter(|n| n.vel != 0.0).map(|n| (n.start, n.end)).collect()
+    }
+
+    #[test]
+    fn compound_midi_and_musicxml_roundtrip() {
+        // 점4분 두 박, 다음 마디는 8분 셋과 점4분 한 박. 4분 = 96유닛 = 0.5초.
+        let phrase = [(60, 3), (62, 3), (64, 1), (65, 1), (67, 1), (69, 3)];
+        let mut notes = Vec::new();
+        let mut pos = 0.0;
+        for (pitch, eighths) in phrase {
+            let end = pos + eighths as f64 * 0.25;
+            notes.push(crate::audio::ANote { start: pos, end, pitch, vel: 80 });
+            pos = end;
+        }
+        let part = crate::audio::Part { notes, ..Default::default() };
+        let smf = crate::audio::parts_to_smf_meter(&[part], 120.0, 6, 8);
+        let midi = crate::midi_io::read_midi_bytes(&smf, false, false).unwrap();
+        let note_xml = |step: &str, dur: i32| format!("<note><pitch><step>{step}</step><octave>4</octave></pitch><duration>{dur}</duration></note>");
+        let xml = format!("<score-partwise><part id='P1'><measure><attributes><divisions>2</divisions><time><beats>6</beats><beat-type>8</beat-type></time></attributes>
+            <direction><direction-type><metronome><beat-unit>quarter</beat-unit><beat-unit-dot/><per-minute>80</per-minute></metronome></direction-type></direction>
+            {}{}</measure><measure>{}{}{}{}</measure></part></score-partwise>",
+            note_xml("C", 3), note_xml("D", 3), note_xml("E", 1), note_xml("F", 1), note_xml("G", 1), note_xml("A", 3));
+        let xml = crate::musicxml_io::read_musicxml_text(&xml).unwrap();
+        let grid = BeatGrid::new(16, "auto").unwrap();
+        for song in [midi, xml] {
+            assert_eq!(song.timesigs, [(0.0, 6, 8)]);
+            assert_eq!(song.tempos, [(0.0, 120.0)]);
+            assert_eq!(song_bars(&song, &grid, 576.0), [0, 288, 576]);
+            let res = convert_song(&song, &Options::default()).unwrap();
+            assert!(res.scores[0].parts[0].contains('.'));
+            let (preview, _) = preview_midi_with_meter(&res.scores, 0, 0, false, uniform_meter(&song)).unwrap();
+            assert_eq!(crate::midi_io::read_midi_bytes(&preview, false, false).unwrap().timesigs, song.timesigs);
+            let (parts, _) = scores_to_notes(&res.scores).unwrap();
+            let played: Vec<_> = parts[0].iter().map(|n| (n.pitch, n.start as i64, n.end as i64)).collect();
+            assert_eq!(played, [(60, 0, 144), (62, 144, 288), (64, 288, 336), (65, 336, 384), (67, 384, 432), (69, 432, 576)]);
+        }
+    }
+
+    #[test]
+    fn preview_uses_only_a_known_constant_meter() {
+        let mut song = Song::default();
+        for sigs in [vec![], vec![(96.0, 6, 8)], vec![(0.0, 6, 0)], vec![(0.0, 6, 8), (288.0, 3, 4)]] {
+            song.timesigs = sigs;
+            assert_eq!(uniform_meter(&song), None);
+        }
+        song.timesigs = vec![(0.0, 6, 8), (288.0, 6, 8)];
+        assert_eq!(uniform_meter(&song), Some((6, 8)));
+    }
+
+    #[test]
+    fn compound_bass_groups_three_eighths() {
+        let grid = BeatGrid::new(16, "auto").unwrap();
+        let song = Song {
+            tracks: vec![Track::new("Bass", vec![Note::new(0.0, 144.0, 60, 80.0), Note::new(144.0, 288.0, 65, 80.0)])],
+            timesigs: vec![(0.0, 6, 8)], ..Default::default()
+        };
+        let opts = Options { auto_bass: true, tempo_all_parts: true, drum_style: "풍성하게".into(), ..Default::default() };
+        let bass = bass_part(&song, &opts, &grid, &[], &mut Vec::new()).unwrap();
+        assert_eq!(bass[0].iter().map(|n| n.pitch).collect::<Vec<_>>(), [36, 36, 48, 41, 41, 53]);
     }
 
     #[test]

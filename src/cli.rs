@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 use std::io::Write;
 
 use crate::convert::{
-    convert_song, load_song, write_preview, write_split, ConvError, LoadOpts, Options, INSTRUMENTS, INSTRUMENT_DEFAULT,
+    convert_song, load_song, write_song_preview, write_split, ConvError, LoadOpts, Options, INSTRUMENTS, INSTRUMENT_DEFAULT,
 };
 use crate::mobile_io::read_mobile_mml;
 use crate::omr::set_audiveris_path;
@@ -517,7 +517,7 @@ pub fn main(argv: &[String]) -> i32 {
         if let Some(parent) = std::path::Path::new(pv).parent() {
             let _ = std::fs::create_dir_all(parent);
         }
-        match write_preview(&res.scores, pv, res.sound_shift, 0, false) {
+        match write_song_preview(&res.scores, pv, res.sound_shift, 0, false, Some(&song)) {
             Ok(skipped) => {
                 let extra = if skipped > 0 { format!(" (범위 밖 음 {}개는 건너뜀)", skipped) } else { String::new() };
                 println!("미리듣기 MIDI 저장: {}{}", pv, extra);
@@ -537,7 +537,7 @@ pub fn main(argv: &[String]) -> i32 {
             let stem = pv.strip_suffix(".mid").unwrap_or(pv);
             let path = format!("{}_p{:02}_{}.mid", stem, p, if inst.is_empty() { "기본" } else { inst.as_str() });
             let prog = crate::convert::preview_program(&inst);
-            if let Err(e) = write_preview(&group, &path, res.sound_shift, prog, false) {
+            if let Err(e) = write_song_preview(&group, &path, res.sound_shift, prog, false, Some(&song)) {
                 eprintln!("{}", e);
             }
         }

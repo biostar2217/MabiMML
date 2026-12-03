@@ -312,6 +312,16 @@ pub fn unit_to_ms(tempos: &[(f64, f64)]) -> impl Fn(f64) -> f64 {
 /// parts: [[Note]], tempos: [(unit, bpm)]. PPQ = 96. flat_tempo: 1틱 = 1ms, 템포 하나.
 /// MIDI로 낼 수 없는 음 높이(0~127 밖)는 건너뛰고 그 개수를 돌려준다.
 pub fn midi_bytes(parts: &[Vec<Note>], tempos: &[(f64, f64)], programs: Option<&[i64]>, flat_tempo: bool) -> (Vec<u8>, usize) {
+    midi_bytes_with_meter(parts, tempos, programs, flat_tempo, None)
+}
+
+/// MIDI 메트로놈은 4분음표당 24클록. 6/8·9/8·12/8에서는 점4분마다 친다.
+pub(crate) fn meter_event(num: u8, den: u8) -> Vec<u8> {
+    let clocks = if den == 8 && matches!(num, 6 | 9 | 12) { 36 } else { (96 / den).max(1) };
+    vec![0xff, 0x58, 4, num, den.ilog2() as u8, clocks, 8]
+}
+
+pub(crate) fn midi_bytes_with_meter(parts: &[Vec<Note>], tempos: &[(f64, f64)], programs: Option<&[i64]>, flat_tempo: bool, meter: Option<(u8, u8)>) -> (Vec<u8>, usize) {
     let mut ppq: u16 = 96;
     let mut skipped = 0;
     let mut parts: Vec<Vec<Note>> = parts.to_vec();
@@ -341,6 +351,9 @@ pub fn midi_bytes(parts: &[Vec<Note>], tempos: &[(f64, f64)], programs: Option<&
     }
     let mut chunks = Vec::new();
     let mut ev = Vec::new();
+    if let Some((num, den)) = meter {
+        ev.push((0.0, 0, meter_event(num, den)));
+    }
     for &(t, bpm) in &tempos {
         let us = py_round(60_000_000.0 / bpm) as u32;
         let b = us.to_be_bytes();

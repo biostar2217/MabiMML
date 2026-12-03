@@ -212,20 +212,21 @@ pub fn groove_slots(grid: &Grid, onsets: &[(f64, f64)]) -> Option<Vec<usize>> {
     (pick.len() >= 2).then_some(pick)
 }
 
-fn beat_slots(bpb: usize, every: usize) -> Vec<usize> {
-    (0..bpb).step_by(every.max(1)).map(|b| b * 4).collect()
+fn beat_slots(grid: &Grid, every: usize) -> Vec<usize> {
+    (0..grid.beats_per_bar).step_by(every).map(|b| b * grid.slots_per_beat).collect()
 }
 
 /// 스타일별 (화음 줄 치는 자리, 베이스 치는 자리) — 마디 안 16분 칸 번호
-fn strike_plan(style: Style, bpb: usize, groove: Option<&[usize]>) -> (Vec<usize>, Vec<usize>) {
-    let bs = bpb * 4;
+fn strike_plan(style: Style, grid: &Grid, groove: Option<&[usize]>) -> (Vec<usize>, Vec<usize>) {
+    let bpb = grid.beats_per_bar;
+    let bs = grid.bar_slots() as usize;
     let half = if bpb % 2 == 0 && bpb >= 4 { vec![0, bs / 2] } else { vec![0] };
     match style {
-        Style::Clean => (if bpb == 4 { vec![0, 8] } else { beat_slots(bpb, if bpb % 3 == 0 { 3 } else { 2 }) }, vec![0]),
+        Style::Clean => (beat_slots(grid, if bpb % 3 == 0 { 3 } else { 2 }), vec![0]),
         Style::Groove => {
             let h = match groove {
                 Some(g) if g.len() >= 2 => g.to_vec(),
-                _ => beat_slots(bpb, 1),
+                _ => beat_slots(grid, 1),
             };
             (h, half)
         }
@@ -236,7 +237,7 @@ fn strike_plan(style: Style, bpb: usize, groove: Option<&[usize]>) -> (Vec<usize
             }
             h.sort();
             h.dedup();
-            (h, beat_slots(bpb, 1))
+            (h, beat_slots(grid, 1))
         }
     }
 }
@@ -311,13 +312,12 @@ fn bass_pitch(pc: u8) -> u8 {
 pub fn arrange_lines(chords: &[ANote], melody: &[ANote], grid: &Grid, groove: Option<&[usize]>, style: Style) -> (Vec<ANote>, Vec<ANote>) {
     let q = grid.q();
     let bar = grid.bar();
-    let bpb = grid.beats_per_bar.max(1);
-    let bs = bpb * 4;
+    let bs = grid.bar_slots() as usize;
     let spans = chord_spans(chords, q);
     if spans.is_empty() {
         return (Vec::new(), Vec::new());
     }
-    let (hpos, bpos) = strike_plan(style, bpb, groove);
+    let (hpos, bpos) = strike_plan(style, grid, groove);
     let end = spans.last().map(|s| s.end).unwrap_or(0.0);
     let nbars = (end / bar).ceil().max(0.0) as i64;
     let mut harm: Vec<ANote> = Vec::new();
@@ -400,15 +400,14 @@ pub fn arrange_lines(chords: &[ANote], melody: &[ANote], grid: &Grid, groove: Op
 pub fn arrange_block(chords: &[ANote], melody: &[ANote], grid: &Grid, groove: Option<&[usize]>, style: Style) -> Vec<ANote> {
     let q = grid.q();
     let bar = grid.bar();
-    let bpb = grid.beats_per_bar.max(1);
-    let bs = bpb * 4;
+    let bs = grid.bar_slots() as usize;
     let spans = chord_spans(chords, q);
     // 블록 화음: 깔끔하게 = 마디 첫 박, 원곡 리듬 = 틀의 강한 자리 네 곳까지, 풍성하게 = 박마다 + 틀
     let hpos: Vec<usize> = match style {
         Style::Clean => vec![0],
-        Style::Groove => strike_plan(Style::Groove, bpb, groove).0.into_iter().take(4).collect(),
+        Style::Groove => strike_plan(Style::Groove, grid, groove).0.into_iter().take(4).collect(),
         Style::Full => {
-            let mut v = beat_slots(bpb, 1);
+            let mut v = beat_slots(grid, 1);
             if let Some(g) = groove {
                 v.extend(g.iter().copied());
             }
@@ -452,6 +451,10 @@ pub fn arrange_block(chords: &[ANote], melody: &[ANote], grid: &Grid, groove: Op
 /// 멜로디 옥타브: 곡 전체(가운데 음)가 G4 언저리(62~74)에 오게 한 번에 옮기고, 그래도 [lo, hi] 를 벗어나는 프레이즈(1박 넘는 쉼으로 나뉨)만
 /// 프레이즈째 한 옥타브 옮긴다. 음 하나씩 접으면 선율이 꺾여 '음치'처럼 들린다. 돌려주는 것: (전체 이동 반음, 옮긴 프레이즈 수)
 pub fn place_melody(melody: &mut [ANote], q: f64, lo: u8, hi: u8) -> (i32, usize) {
+    place_melody_with(melody, q, lo, hi, &[12, -12])
+}
+
+pub(crate) fn place_melody_with(melody: &mut [ANote], q: f64, lo: u8, hi: u8, shifts: &[i32]) -> (i32, usize) {
     if melody.is_empty() {
         return (0, 0);
     }
@@ -515,7 +518,11 @@ pub fn place_melody(melody: &mut [ANote], q: f64, lo: u8, hi: u8) -> (i32, usize
             }
             c
         };
-        let best = [12, -12].into_iter().map(|k| (out_of(&ps, k) + 2 * jumps(k), k)).min_by_key(|x| x.0);
+        // 두 옥타브를 옮겨야 전부 들어가는 낮은 프레이즈도 있다. 한 옥타브만 올리면
+        // 남은 저음만 악기 변환에서 다시 올라가 이웃한 음의 순서가 뒤집힌다.
+        let best = shifts.iter().copied()
+            .filter(|k| k.abs() == 12 || out_of(&ps, *k) == 0)
+            .map(|k| (out_of(&ps, k) + 2 * jumps(k), k)).min_by_key(|x| x.0);
         if let Some((c, k)) = best {
             if c < base {
                 for i in ph {

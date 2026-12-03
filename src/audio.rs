@@ -1142,8 +1142,12 @@ fn track_chunk(events: &mut Vec<(u32, u8, Vec<u8>)>) -> Vec<u8> {
     c
 }
 
-/// 트랙들을 SMF 1형식 바이트로 (템포 120 고정, 1초 = 960틱)
+/// 트랙들을 4분음표 기준 박자표의 SMF 1형식으로 쓴다.
 pub fn parts_to_smf(parts: &[Part], bpm: f64, beats_per_bar: usize) -> Vec<u8> {
+    parts_to_smf_meter(parts, bpm, beats_per_bar.clamp(2, 12) as u8, 4)
+}
+
+pub(crate) fn parts_to_smf_meter(parts: &[Part], bpm: f64, numerator: u8, denominator: u8) -> Vec<u8> {
     let tick = |s: f64| -> u32 { (s.max(0.0) * bpm / 60.0 * PPQ as f64).round() as u32 };
     let mut out = b"MThd".to_vec();
     out.extend_from_slice(&6u32.to_be_bytes());
@@ -1153,7 +1157,7 @@ pub fn parts_to_smf(parts: &[Part], bpm: f64, beats_per_bar: usize) -> Vec<u8> {
     let us = (60_000_000.0 / bpm) as u32;
     let mut t0 = vec![
         (0u32, 0u8, vec![0xFF, 0x51, 0x03, (us >> 16) as u8, (us >> 8) as u8, us as u8]),
-        (0u32, 0u8, vec![0xFF, 0x58, 0x04, beats_per_bar.clamp(2, 12) as u8, 2, 24, 8]),
+        (0u32, 0u8, crate::midi_io::meter_event(numerator, denominator)),
     ];
     out.extend(track_chunk(&mut t0));
     for (i, p) in parts.iter().enumerate() {
