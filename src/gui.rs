@@ -447,6 +447,8 @@ pub struct App {
     /// 고품질 서버 남은 횟수 (채보 창을 열 때 새로 받음)
     quota: Option<crate::audio_server::Quota>,
     quota_rx: Option<Receiver<Result<crate::audio_server::Quota, String>>>,
+    /// 남은 횟수를 마지막으로 물은 때 (실패하면 창이 열려 있는 동안 다시 묻기용)
+    quota_at: Option<Instant>,
     audio_file: String,
     // 직접 입력 창
     direct_open: bool,
@@ -608,6 +610,7 @@ impl App {
             ai_for: None,
             quota: None,
             quota_rx: None,
+            quota_at: None,
             audio_file: String::new(),
             direct_open: false,
             direct_saved: vec![vec![String::new()], vec![String::new()], vec![String::new()]],
@@ -844,6 +847,8 @@ impl App {
             self.audio_file = path.to_string();
             self.yt_url.clear();
             self.yt_open = true;
+            // 파일 열기·끌어 놓기로 창이 열려도 남은 횟수를 받는다 (예전엔 버튼으로 열 때만 받아 '고속 (준비 중)'으로 남음)
+            self.start_quota();
         } else {
             self.load(path);
         }
@@ -4342,6 +4347,7 @@ impl App {
         if self.quota_rx.is_some() {
             return;
         }
+        self.quota_at = Some(Instant::now());
         let (tx, rx) = channel();
         std::thread::spawn(move || {
             let _ = tx.send(crate::audio_server::fetch_quota());
@@ -4401,8 +4407,14 @@ impl App {
                 (M::Piano, "피아노 곡 (내 PC)", "피아노 전용 모델이라 가장 정확해요"),
                 (M::General, "그 밖의 곡 · 빠르게 (내 PC)", "어떤 악기든 빠르게, 덜 정확"),
             ];
+            // 아직 못 받았으면(받기 실패·창을 다른 길로 연 경우) 창이 열려 있는 동안 10초마다 다시 묻는다
+            if self.quota.is_none() && self.quota_rx.is_none() && self.quota_at.map_or(true, |t| t.elapsed() >= Duration::from_secs(10)) {
+                self.start_quota();
+            }
             if self.quota_rx.is_some() {
                 ui.ctx().request_repaint_after(Duration::from_millis(200));
+            } else if self.quota.is_none() {
+                ui.ctx().request_repaint_after(Duration::from_secs(10));
             }
             if let Some(rx) = &self.quota_rx {
                 if let Ok(r) = rx.try_recv() {
