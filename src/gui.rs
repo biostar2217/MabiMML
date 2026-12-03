@@ -416,6 +416,33 @@ struct SectionPick {
     go: Option<(f64, f64)>,
 }
 
+/// 편곡 후보 줄: 같은 채보 결과(서버 한 번)로 깔끔하게·원곡 리듬·풍성하게를 만들어 앞 20초씩 들어 보고 고른다
+struct Cands {
+    /// 다시 만들 때 여는 음원 (링크는 받은 파일), 채보 방식, 구간
+    src: String,
+    mode: crate::audio::AudioMode,
+    section: Option<(f64, f64)>,
+    /// 지금 화면의 곡이 쓴 후보
+    current: crate::audio_play::Style,
+    /// 만든 후보 (Style::ALL 순서)
+    built: [Option<(Song, ConvResult)>; 3],
+    /// 만드는 중: (후보, 다 되면 할 일, 받을 곳)
+    busy: Option<(crate::audio_play::Style, CandThen, Receiver<Result<(Song, ConvResult), String>>)>,
+    err: String,
+    /// 미리 듣는 후보와 멈출 때, 듣기 전 재생 위치
+    playing: Option<(crate::audio_play::Style, Instant, f64)>,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum CandThen {
+    Play,
+    Choose,
+}
+
+fn style_idx(s: crate::audio_play::Style) -> usize {
+    crate::audio_play::Style::ALL.iter().position(|x| *x == s).unwrap_or(1)
+}
+
 pub struct App {
     pal: Palette,
     saved: Saved,
@@ -469,6 +496,12 @@ pub struct App {
     quota_err: Option<String>,
     audio_file: String,
     audio_section: SectionPick,
+    /// 편곡 후보 줄 (서버 방식으로 채보한 곡만)
+    cands: Option<Cands>,
+    /// 마지막 음원 채보 요청: (방식, 구간, 그때 편곡 후보)
+    audio_req: Option<(crate::audio::AudioMode, Option<(f64, f64)>, crate::audio_play::Style)>,
+    /// 고른 편곡 후보 (설정 arrange_style, 기본 원곡 리듬)
+    arrange_default: crate::audio_play::Style,
     // 직접 입력 창
     direct_open: bool,
     direct_saved: Vec<Vec<String>>,
@@ -633,6 +666,9 @@ impl App {
             quota_err: None,
             audio_file: String::new(),
             audio_section: SectionPick::default(),
+            cands: None,
+            audio_req: None,
+            arrange_default: crate::audio_play::Style::from_key(config::load().get("arrange_style").and_then(|v| v.as_str()).unwrap_or("groove")).unwrap_or(crate::audio_play::Style::Groove),
             direct_open: false,
             direct_saved: vec![vec![String::new()], vec![String::new()], vec![String::new()]],
             direct_status: String::new(),
@@ -719,6 +755,7 @@ impl App {
         if std::env::var_os("MABIMML_SHOTS").is_none() || std::env::var_os("MABIMML_SHOT_NOTICES").is_some() {
             app.load_notices();
         }
+        crate::audio_play::set_style(app.arrange_default);
         app.sheet_window = app.saved.sheet_window && (std::env::var_os("MABIMML_SHOTS").is_none() || std::env::var_os("MABIMML_SHOT_SHEETWIN").is_some());
         app
     }
@@ -890,6 +927,8 @@ impl App {
         let audio_mode = self.audio_mode;
         let audio_ai = self.audio_ai;
         let audio_section = self.audio_section.go.take();
+        self.cands = None;
+        self.audio_req = if is_audio { Some((audio_mode, audio_section, crate::audio_play::style())) } else { None };
         let prog = if is_audio {
             Progress::new(&["음원 채보 중", "MML 만드는 중"], Some(&[90.0, 10.0]))
         } else if omr_new {
@@ -981,6 +1020,7 @@ impl App {
                 }
                 self.show_song(&path, song.clone());
                 self.apply_audio_defaults(&path);
+                self.start_cands(&path);
                 // MML 만들기도 백그라운드에서 (큰 MIDI 는 오래 걸릴 수 있음)
                 let opts = self.convert_options();
                 let l = self.loading.as_mut().unwrap();
@@ -1011,6 +1051,12 @@ impl App {
                 if l.progress.is_cancelled() {
                     self.status = "MML 만들기를 취소했습니다. 설정을 바꾸거나 '변환'을 누르면 다시 만듭니다".into();
                     return;
+                }
+                if let (Some(c), Some(song)) = (self.cands.as_mut(), self.song.as_ref()) {
+                    let i = style_idx(c.current);
+                    if c.built[i].is_none() {
+                        c.built[i] = Some((song.clone(), (*res).clone()));
+                    }
                 }
                 self.show_result(*res);
                 self.after_convert_notes();
@@ -3301,6 +3347,7 @@ impl App {
                     });
                 });
             });
+            self.cands_row(ui);
             if !self.tracks_open {
                 return;
             }
@@ -4669,6 +4716,186 @@ impl App {
         Ok(Some((a, b)))
     }
 
+    // ---------- 편곡 후보 ----------
+
+    /// 음원 채보가 끝난 뒤: 편곡 후보가 달라지는 서버 방식이면 후보 줄을 만든다 (내 PC 방식·OST·자동의 내 PC 대체는 숨김)
+    fn start_cands(&mut self, path: &str) {
+        use crate::audio::AudioMode as M;
+        let Some((mode, section, style)) = self.audio_req.take() else { return };
+        let show = match mode {
+            M::Server | M::ServerBand | M::ServerRhythm => true,
+            M::Auto => crate::audio_auto::last_route() == Some(crate::audio_auto::AutoRoute::Song),
+            _ => false,
+        };
+        if !show || !crate::audio::is_audio_ext(&crate::omr::ext_of(path)) {
+            return;
+        }
+        self.cands = Some(Cands { src: path.to_string(), mode, section, current: style, built: [None, None, None], busy: None, err: String::new(), playing: None });
+    }
+
+    /// 후보 만들기: 같은 음원·방식·구간으로 다시 읽는다 (서버 결과·내 PC 분석은 기억에서, 서버에 다시 보내지 않음)
+    fn cand_build(&mut self, st: crate::audio_play::Style, then: CandThen) {
+        if self.loading.is_some() {
+            return;
+        }
+        let opts = self.convert_options();
+        let Some(c) = self.cands.as_mut() else { return };
+        if c.busy.is_some() {
+            return;
+        }
+        c.err.clear();
+        let (src, mode, section) = (c.src.clone(), c.mode, c.section);
+        let (tx, rx) = channel();
+        std::thread::spawn(move || {
+            crate::audio_server::set_memo_only(true);
+            crate::audio_play::set_style(st);
+            let lo = LoadOpts { audio_mode: mode, audio_section: section, ..Default::default() };
+            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| load_song(&src, &lo)))
+                .unwrap_or_else(|_| Err(ConvError::Msg("편곡 후보를 만들다 내부 오류가 났습니다".into())))
+                .map_err(|e| e.to_string())
+                .and_then(|song| convert_song(&song, &opts).map(|res| (song, res)).map_err(|e| format!("변환 실패: {}", e)));
+            let _ = tx.send(r);
+        });
+        c.busy = Some((st, then, rx));
+    }
+
+    /// 만든 후보 받기, 앞 20초 미리 듣기 멈추기
+    fn poll_cands(&mut self, ctx: &egui::Context) {
+        let Some(c) = self.cands.as_mut() else { return };
+        if let Some((st, then, rx)) = &c.busy {
+            ctx.request_repaint_after(Duration::from_millis(200));
+            if let Ok(r) = rx.try_recv() {
+                let (st, then) = (*st, *then);
+                c.busy = None;
+                // 전역 편곡 후보는 고른 것으로 되돌린다 (다음 채보용)
+                crate::audio_play::set_style(self.arrange_default);
+                match r {
+                    Ok(x) => {
+                        c.built[style_idx(st)] = Some(x);
+                        match then {
+                            CandThen::Play => self.cand_play(st),
+                            CandThen::Choose => self.cand_choose(st),
+                        }
+                    }
+                    Err(e) => c.err = format!("'{}' 후보를 만들지 못했어요: {}", st.label(), e),
+                }
+                return;
+            }
+        }
+        if let Some((_, until, seek)) = c.playing {
+            if Instant::now() >= until || !self.player.is_playing() {
+                c.playing = None;
+                self.player.stop();
+                self.was_playing = false;
+                self.seek_ms = seek;
+            } else {
+                ctx.request_repaint_after(Duration::from_millis(200));
+            }
+        }
+    }
+
+    /// 후보의 앞 20초만 듣기 (듣던 것은 멈춤)
+    fn cand_play(&mut self, st: crate::audio_play::Style) {
+        let prog = self.preview_prog();
+        let Some(c) = self.cands.as_mut() else { return };
+        let Some((_, res)) = &c.built[style_idx(st)] else {
+            self.cand_build(st, CandThen::Play);
+            return;
+        };
+        let (scores, shift) = (res.scores.clone(), res.sound_shift);
+        let seek = c.playing.map(|x| x.2).unwrap_or(self.seek_ms);
+        self.player.stop();
+        self.was_playing = false;
+        // 화면 찍기 시험 때는 소리를 내지 않는다
+        if self.shots.is_some() {
+            c.playing = Some((st, Instant::now() + Duration::from_millis(1500), seek));
+            self.status = format!("'{}' 앞 20초 듣는 중 (시험: 소리 없음)", st.label());
+            return;
+        }
+        match self.player.play_from(&scores, shift, prog, 0) {
+            Ok(_) => {
+                c.playing = Some((st, Instant::now() + Duration::from_secs(20), seek));
+                self.status = format!("'{}' 앞 20초 듣는 중", st.label());
+            }
+            Err(e) => c.err = format!("재생하지 못했어요: {}", e),
+        }
+    }
+
+    /// 후보를 지금 곡으로 (그 방식으로 채보한 것과 같게) + 다음에도 이 후보로
+    fn cand_choose(&mut self, st: crate::audio_play::Style) {
+        let Some(c) = self.cands.as_mut() else { return };
+        let Some((song, _)) = c.built[style_idx(st)].clone() else {
+            self.cand_build(st, CandThen::Choose);
+            return;
+        };
+        if c.playing.is_some() {
+            c.playing = None;
+            self.player.stop();
+            self.was_playing = false;
+        }
+        c.current = st;
+        self.arrange_default = st;
+        crate::audio_play::set_style(st);
+        let mut cfg = config::load();
+        cfg.insert("arrange_style".into(), json!(st.key()));
+        config::save(&cfg);
+        let path = self.path.clone();
+        self.show_song(&path, song);
+        self.convert(false);
+        self.status = format!("편곡을 '{}'(으)로 바꿨어요. 다음 채보도 이 편곡으로 해요", st.label());
+    }
+
+    /// 결과 칸의 '편곡 고르기' 줄
+    fn cands_row(&mut self, ui: &mut Ui) {
+        let p = self.pal;
+        let Some(c) = &self.cands else { return };
+        let busy = c.busy.as_ref().map(|b| b.0);
+        let playing = c.playing.map(|x| x.0);
+        let current = c.current;
+        let err = c.err.clone();
+        let idle = busy.is_none() && self.loading.is_none();
+        let mut act: Option<(crate::audio_play::Style, Option<CandThen>)> = None;
+        ui.label(RichText::new("편곡 고르기 · 이름을 누르면 그 편곡으로 (서버 횟수 안 씀)").font(theme::bold(12.5)).color(p.wine))
+            .on_hover_text("같은 채보 결과로 반주만 다르게 만들어요. 서버에 다시 보내지 않아요. 고른 편곡은 다음 채보에도 써요");
+        ui.horizontal_wrapped(|ui| {
+            for st in crate::audio_play::Style::ALL {
+                let cur = st == current;
+                let name = if cur { format!("● {}", st.label()) } else { st.label().to_string() };
+                let r = ui.add_enabled(idle || cur, egui::SelectableLabel::new(cur, RichText::new(name).strong()));
+                if !cur && r.on_hover_text("이걸로: 이 편곡을 지금 악보로").clicked() {
+                    act = Some((st, Some(CandThen::Choose)));
+                }
+                if busy == Some(st) {
+                    ui.spinner();
+                    ui.label(RichText::new("만드는 중…").size(12.0).color(p.muted));
+                } else {
+                    let play_text = if playing == Some(st) { "■ 멈춤" } else { "▶ 앞 20초" };
+                    if ui.add_enabled(idle, egui::Button::new(play_text).small()).clicked() {
+                        act = Some((st, if playing == Some(st) { None } else { Some(CandThen::Play) }));
+                    }
+                }
+                ui.add_space(8.0);
+            }
+        });
+        if !err.is_empty() {
+            ui.label(RichText::new(err).size(12.0).color(theme::OVER));
+        }
+        match act {
+            Some((_, None)) => {
+                if let Some(c) = self.cands.as_mut() {
+                    if let Some((_, _, seek)) = c.playing.take() {
+                        self.player.stop();
+                        self.was_playing = false;
+                        self.seek_ms = seek;
+                    }
+                }
+            }
+            Some((st, Some(CandThen::Play))) => self.cand_play(st),
+            Some((st, Some(CandThen::Choose))) => self.cand_choose(st),
+            None => {}
+        }
+    }
+
     fn direct_window(&mut self, ctx: &egui::Context) {
         if !self.direct_open {
             return;
@@ -4973,7 +5200,60 @@ impl App {
         let edit_shot = std::env::var_os("MABIMML_SHOT_EDIT").is_some();
         let audio_shot = std::env::var_os("MABIMML_SHOT_AUDIO").is_some();
         let notice_shot = std::env::var_os("MABIMML_SHOT_NOTICES").is_some();
+        let arrange_shot = std::env::var_os("MABIMML_SHOT_ARRANGE").is_some();
+        let cand_busy = self.cands.as_ref().is_some_and(|c| c.busy.is_some());
         match step {
+            // 시험용: 편곡 후보 줄 (MABIMML_SS2_CACHE 저장본으로, 서버에 보내지 않음) 곡 열기 → 깔끔하게 듣기 → 풍성하게 고르기
+            0 if arrange_shot => {
+                if let Some(s) = &song {
+                    self.load(s);
+                }
+                wait_ms = 400;
+            }
+            1 if arrange_shot => {
+                if busy { again = true; wait_ms = 300; } else { wait_ms = 900; }
+            }
+            2 if arrange_shot => shot = Some("편곡_1_후보줄.png"),
+            3 if arrange_shot => {
+                self.cand_play(crate::audio_play::Style::Clean);
+                wait_ms = 300;
+            }
+            4 | 7 if arrange_shot => {
+                if cand_busy { again = true; wait_ms = 300; } else { wait_ms = 600; }
+            }
+            5 if arrange_shot => shot = Some("편곡_2_깔끔하게_듣기.png"),
+            6 if arrange_shot => {
+                self.cand_choose(crate::audio_play::Style::Full);
+                wait_ms = 300;
+            }
+            8 if arrange_shot => {
+                // 후보마다 음 수·MML 글자 수를 적어 둔다 (후보가 서로 다른지 확인용)
+                let mut t = String::new();
+                if let Some(c) = &self.cands {
+                    t.push_str(&format!("지금 후보: {}
+오류: {}
+", c.current.key(), c.err));
+                    for (i, b) in c.built.iter().enumerate() {
+                        if let Some((song, res)) = b {
+                            let notes: usize = song.tracks.iter().map(|x| x.notes.len()).sum();
+                            let chars: usize = res.scores.iter().map(|x| x.clipboard().chars().count()).sum();
+                            t.push_str(&format!("{}: 음 {}개, MML {}자
+", crate::audio_play::Style::ALL[i].key(), notes, chars));
+                        }
+                    }
+                } else {
+                    t.push_str("후보 줄 없음
+");
+                }
+                t.push_str(&format!("상태: {}
+", self.status));
+                if let Some(sh) = &self.shots {
+                    let _ = std::fs::create_dir_all(&sh.dir);
+                    let _ = std::fs::write(sh.dir.join("편곡_결과.txt"), t);
+                }
+                shot = Some("편곡_3_풍성하게_고름.png");
+            }
+            9 if arrange_shot => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
             // 시험용: 공지사항 (시험 서버 MABIMML_NOTICES_URL, 빈 설정 MABIMML_CONFIG 로) 버튼 빨간 점 → 게시판 창
             0 if notice_shot => {
                 if self.nt_rx.is_some() {
@@ -5302,6 +5582,7 @@ impl eframe::App for App {
             }
         }
         self.poll_loading();
+        self.poll_cands(ctx);
         self.poll_ai();
         self.poll_update();
         // 설정을 바꾸면 0.3초 뒤 바로 MML에 반영

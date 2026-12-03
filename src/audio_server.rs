@@ -563,6 +563,19 @@ fn memo_key(path_or_url: &str) -> String {
     }
 }
 
+thread_local! {
+    static MEMO_ONLY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// 이 스레드에서는 기억해 둔 서버 결과만 쓰고 서버에 보내지 않는다 (편곡 후보 다시 만들기: 하루 횟수를 쓰지 않게)
+pub fn set_memo_only(on: bool) {
+    MEMO_ONLY.with(|m| m.set(on));
+}
+
+pub fn memo_only() -> bool {
+    MEMO_ONLY.with(|m| m.get())
+}
+
 pub(crate) fn server_result(path_or_url: &str, prog: Option<&Arc<Progress>>, log: Log, backing: bool) -> Result<Value, String> {
     let key = memo_key(path_or_url);
     if let Some((k, had_backing, v)) = LAST_RESULT.lock().ok().and_then(|m| m.clone()) {
@@ -572,6 +585,9 @@ pub(crate) fn server_result(path_or_url: &str, prog: Option<&Arc<Progress>>, log
             }
             return Ok(v);
         }
+    }
+    if MEMO_ONLY.with(|m| m.get()) {
+        return Err("받아 둔 서버 결과가 없어요. 곡을 다시 채보해 주세요 (서버 횟수를 쓰지 않으려고 멈춤)".into());
     }
     let r = server_result_fetch(path_or_url, prog, log, backing);
     if let (Ok(v), Ok(mut m)) = (&r, LAST_RESULT.lock()) {

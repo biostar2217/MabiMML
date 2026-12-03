@@ -89,6 +89,30 @@ pub fn classify(res: &Value) -> AutoPick {
     }
 }
 
+/// 자동 방식이 마지막으로 간 길 (채보 창의 편곡 후보 줄을 보일지 정할 때)
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AutoRoute {
+    /// 노래 곡 (고품질 서버): 편곡 후보가 다름
+    Song,
+    /// 연주곡 (OST 고품질)
+    Ost,
+    /// 서버를 못 써 내 PC 노래 방식
+    Local,
+}
+
+static LAST_ROUTE: std::sync::Mutex<Option<AutoRoute>> = std::sync::Mutex::new(None);
+
+/// 자동 방식이 마지막으로 간 길 (아직 없으면 None)
+pub fn last_route() -> Option<AutoRoute> {
+    LAST_ROUTE.lock().ok().and_then(|r| *r)
+}
+
+fn set_route(r: Option<AutoRoute>) {
+    if let Ok(mut m) = LAST_ROUTE.lock() {
+        *m = r;
+    }
+}
+
 /// 6분 넘는 곡이라 거절된 오류인지 (자동 방식은 이때 내 PC 로 넘어가지 않고 구간을 고르게 함)
 pub fn is_too_long(err: &str) -> bool {
     err.contains("곡이 너무 깁니다")
@@ -102,16 +126,23 @@ pub fn transcribe_auto(path: &str, prog: Option<&Arc<Progress>>, log: Log) -> Re
         }
     };
     let is_cancel = || prog.is_some_and(|p| p.is_cancelled());
+    set_route(None);
     crate::audio_server::check_length(path).map_err(AutoErr::Fail)?;
     say("자동: 곡 종류를 알아보려고 고품질 채보 서버에 보내는 중");
     let res = match crate::audio_server::server_result(path, prog, log, true) {
         Ok(v) => v,
         Err(e) if is_cancel() => return Err(AutoErr::Fail(if e.is_empty() { "취소했습니다".into() } else { e })),
         Err(e) if is_too_long(&e) => return Err(AutoErr::Fail(e)),
-        Err(e) => return Err(AutoErr::Fallback(e)),
+        // 편곡 후보 다시 만들기(서버에 보내지 않음)에서 기억이 없으면 내 PC 로 넘어가지 않고 오류
+        Err(e) if crate::audio_server::memo_only() => return Err(AutoErr::Fail(e)),
+        Err(e) => {
+            set_route(Some(AutoRoute::Local));
+            return Err(AutoErr::Fallback(e));
+        }
     };
     let pick = classify(&res);
     say(&pick.why);
+    set_route(Some(if pick.song { AutoRoute::Song } else { AutoRoute::Ost }));
     if pick.song {
         return crate::audio_server::transcribe(path, prog, log).map_err(AutoErr::Fail);
     }
@@ -121,6 +152,7 @@ pub fn transcribe_auto(path: &str, prog: Option<&Arc<Progress>>, log: Log) -> Re
         // OST 의 내 PC 몫(소리 나누기 파일 등)이 안 되면 받아 둔 서버 결과로 노래 곡 방식 (서버에 다시 보내지 않음)
         Err(e) => {
             say(&format!("자동: OST 방식이 안 돼 서버 멜로디·코드로만 만듭니다 ({})", e));
+            set_route(Some(AutoRoute::Song));
             crate::audio_server::transcribe(path, prog, log).map_err(AutoErr::Fail)
         }
     }
@@ -170,12 +202,26 @@ pub fn trim_to_wav(path: &str, start: f64, end: f64) -> Result<PathBuf, String> 
     let b = ((e * sr as f64).round() as usize).clamp(a, len);
     let stem = std::path::Path::new(path).file_stem().map(|x| x.to_string_lossy().to_string()).unwrap_or_else(|| "음원".into());
     let base = std::env::temp_dir().join("mabimml-section");
-    // 지난번 자른 파일은 지운다 (한 번에 한 곡만 채보)
-    let _ = std::fs::remove_dir_all(&base);
-    let dir = base.join(format!("{}-{}", (s * 10.0).round() as u64, (e * 10.0).round() as u64));
-    std::fs::create_dir_all(&dir).map_err(|e| format!("임시 폴더를 만들지 못했습니다: {}", e))?;
+    let sub = format!("{}-{}", (s * 10.0).round() as u64, (e * 10.0).round() as u64);
+    let dir = base.join(&sub);
     let out = dir.join(format!("{}.wav", stem));
     let n = (b - a) as u32;
+    // 같은 곡·같은 구간을 이미 잘라 두었으면 그대로 (편곡 후보를 다시 만들 때 서버 결과·내 PC 분석 기억이 맞게: 고친 때가 바뀌지 않게)
+    let src_meta = std::fs::metadata(path).ok();
+    let tag = format!("{}|{:?}|{:?}", path, src_meta.as_ref().map(|m| m.len()), src_meta.as_ref().and_then(|m| m.modified().ok()));
+    let tag_file = dir.join("원본.txt");
+    if let Ok(m) = std::fs::metadata(&out) {
+        if m.len() == 44 + n as u64 * 4 && std::fs::read_to_string(&tag_file).ok().as_deref() == Some(tag.as_str()) {
+            return Ok(out);
+        }
+    }
+    // 다른 구간·다른 곡으로 잘라 둔 것은 지운다 (한 번에 한 곡만 채보)
+    if let Ok(rd) = std::fs::read_dir(&base) {
+        for d in rd.flatten() {
+            let _ = std::fs::remove_dir_all(d.path());
+        }
+    }
+    std::fs::create_dir_all(&dir).map_err(|e| format!("임시 폴더를 만들지 못했습니다: {}", e))?;
     let mut w = Vec::with_capacity(44 + (b - a) * 4);
     w.extend_from_slice(b"RIFF");
     w.extend_from_slice(&(36 + n * 4).to_le_bytes());
@@ -195,6 +241,7 @@ pub fn trim_to_wav(path: &str, start: f64, end: f64) -> Result<PathBuf, String> 
         }
     }
     std::fs::write(&out, w).map_err(|e| format!("자른 음원을 저장하지 못했습니다: {}", e))?;
+    let _ = std::fs::write(&tag_file, tag);
     Ok(out)
 }
 
@@ -458,6 +505,11 @@ mod tests {
         let (lr, sr2) = crate::audio::decode_file(out.to_str().unwrap()).unwrap();
         assert_eq!(sr2, sr);
         assert!((lr[0].len() as f64 / sr as f64 - 7.5).abs() < 0.01, "{}", lr[0].len());
+        // 같은 구간을 다시 자르면 새로 쓰지 않는다 (서버 결과 기억의 열쇠인 고친 때가 그대로)
+        let t1 = std::fs::metadata(&out).unwrap().modified().unwrap();
+        let again = trim_to_wav(src.to_str().unwrap(), 5.0, 12.5).unwrap();
+        assert_eq!(again, out);
+        assert_eq!(std::fs::metadata(&again).unwrap().modified().unwrap(), t1);
         // 곡보다 긴 끝은 곡 끝까지
         let out = trim_to_wav(src.to_str().unwrap(), 15.0, 100.0).unwrap();
         let (lr, _) = crate::audio::decode_file(out.to_str().unwrap()).unwrap();
