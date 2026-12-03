@@ -13,6 +13,7 @@ use serde_json::{json, Value};
 use crate::ai;
 use crate::config;
 use crate::feedback;
+use crate::notices;
 use crate::convert::{
     convert_song, load_song, preview_program, will_recognize, write_preview, write_split, ConvError, ConvResult, LoadOpts,
     Options, Score, INSTRUMENTS, INSTRUMENT_DEFAULT, PART_NAMES,
@@ -373,6 +374,13 @@ const FB_HEAD: [&str; 7] = ["번호", "분류", "제목", "글쓴이", "날짜",
 const FB_COLS: [(f32, f32); 7] = [(8.0, 36.0), (48.0, 44.0), (98.0, 222.0), (326.0, 90.0), (422.0, 86.0), (512.0, 70.0), (584.0, 34.0)];
 const FB_CENTER: [bool; 7] = [true, true, false, false, false, true, true];
 
+/// 공지사항 창 너비, 왼쪽 목록 너비, 높이
+const NT_W: f32 = 760.0;
+const NT_LIST_W: f32 = 260.0;
+const NT_H: f32 = 420.0;
+/// 공지사항 버튼의 '새 공지' 빨간 점
+const NT_DOT: Color32 = Color32::from_rgb(0xE5, 0x39, 0x35);
+
 /// 피드백 게시판 창의 화면
 #[derive(Clone, Debug, PartialEq)]
 enum FbView {
@@ -499,6 +507,17 @@ pub struct App {
     fb_list_rx: Option<Receiver<Result<Vec<feedback::Post>, feedback::ListError>>>,
     fb_notice: String,
     fb_new_replies: usize,
+    // 공지사항 창
+    nt_open: bool,
+    nt_list: Option<Vec<notices::Notice>>,
+    nt_err: Option<String>,
+    nt_rx: Option<Receiver<Result<Vec<notices::Notice>, String>>>,
+    /// 오른쪽에 보이는 공지 번호
+    nt_sel: Option<u64>,
+    /// 위쪽 버튼 빨간 점 (안 읽은 새 공지)
+    nt_unread: bool,
+    /// 이번에 창을 열기 전까지 본 번호 (목록에 '새' 표시)
+    nt_seen_before: u64,
     download: Option<Download>,
     // 그림
     icon_tex: Option<egui::TextureHandle>,
@@ -630,6 +649,13 @@ impl App {
             fb_list_rx: None,
             fb_notice: String::new(),
             fb_new_replies: 0,
+            nt_open: false,
+            nt_list: None,
+            nt_err: None,
+            nt_rx: None,
+            nt_sel: None,
+            nt_unread: false,
+            nt_seen_before: 0,
             download: None,
             icon_tex: None,
             icon_theme: String::new(),
@@ -664,6 +690,10 @@ impl App {
         // 글을 쓴 적 있는 PC 면 켤 때 한 번 답변이 왔는지 본다 (시험용 화면 찍기 때는 묻지 않음)
         if feedback::has_client_id() && std::env::var_os("MABIMML_SHOTS").is_none() {
             app.load_board();
+        }
+        // 공지는 켤 때 뒤에서 한 번 받아 온다 (실패해도 다른 기능엔 영향 없음, 시험용 화면 찍기 때는 공지 시험일 때만)
+        if std::env::var_os("MABIMML_SHOTS").is_none() || std::env::var_os("MABIMML_SHOT_NOTICES").is_some() {
+            app.load_notices();
         }
         app.sheet_window = app.saved.sheet_window && (std::env::var_os("MABIMML_SHOTS").is_none() || std::env::var_os("MABIMML_SHOT_SHEETWIN").is_some());
         app
@@ -3061,7 +3091,19 @@ impl App {
                             self.fb_notice.clear();
                             self.load_board();
                         }
-                        ui.add_space(6.0);
+                        ui.add_space(10.0); // 빨간 점 자리
+                        let nt = ui
+                            .add(egui::Button::new(RichText::new("공지사항").font(theme::bold(12.5)).color(Color32::WHITE)).frame(false))
+                            .on_hover_text(if self.nt_unread { "새 공지가 있어요" } else { "업데이트·점검 소식을 봐요" })
+                            .on_hover_cursor(egui::CursorIcon::PointingHand);
+                        if self.nt_unread {
+                            let at = egui::pos2(nt.rect.right() + 4.0, nt.rect.top() + 6.0);
+                            ui.painter().circle(at, 4.0, NT_DOT, egui::Stroke::new(1.5f32, p.wine));
+                        }
+                        if nt.clicked() {
+                            self.open_notices();
+                        }
+                        ui.add_space(8.0);
                         let busy = self.update_rx.is_some() || self.download.is_some();
                         let up = ui
                             .add_enabled(
@@ -3717,6 +3759,208 @@ impl App {
         egui::Frame::none().stroke(egui::Stroke::new(1.0f32, p.line)).inner_margin(6.0).show(ui, |ui| {
             egui::ScrollArea::vertical().id_salt("warn").max_height(warn_h).auto_shrink([false, false]).show(ui, |ui| {
                 ui.add(egui::Label::new(RichText::new(&self.warnings).size(12.5)).wrap());
+            });
+        });
+    }
+
+    // ---------- 공지사항 ----------
+    /// 공지 목록을 뒤에서 받아 온다
+    fn load_notices(&mut self) {
+        if self.nt_rx.is_some() {
+            return;
+        }
+        let (tx, rx) = channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(notices::fetch(VERSION, &notices::notices_url()));
+        });
+        self.nt_rx = Some(rx);
+    }
+
+    fn poll_notices(&mut self) {
+        let Some(rx) = &self.nt_rx else {
+            return;
+        };
+        match rx.try_recv() {
+            Ok(Ok(list)) => {
+                self.nt_rx = None;
+                self.nt_unread = notices::has_unread(&list, notices::seen_id());
+                if self.nt_sel.is_none_or(|id| !list.iter().any(|n| n.id == id)) {
+                    self.nt_sel = list.first().map(|n| n.id);
+                }
+                self.nt_list = Some(list);
+                self.nt_err = None;
+            }
+            Ok(Err(e)) => {
+                self.nt_rx = None;
+                self.nt_err = Some(e);
+            }
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                self.nt_rx = None;
+                self.nt_err = Some(notices::LOAD_ERROR.into());
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => {}
+        }
+    }
+
+    fn open_notices(&mut self) {
+        self.nt_open = true;
+        self.nt_seen_before = notices::seen_id();
+        self.load_notices();
+    }
+
+    fn notices_window(&mut self, ctx: &egui::Context) {
+        self.poll_notices();
+        if self.nt_rx.is_some() {
+            ctx.request_repaint_after(Duration::from_millis(150));
+        }
+        if !self.nt_open {
+            return;
+        }
+        // 열어 본 공지는 읽은 것으로
+        if let Some(list) = &self.nt_list {
+            if self.nt_unread {
+                notices::mark_seen(list);
+                self.nt_unread = false;
+            }
+        }
+        let mut open = true;
+        let mut pick: Option<u64> = None;
+        let mut reload = false;
+        egui::Window::new("공지사항")
+            .id(egui::Id::new("notice_board"))
+            .open(&mut open)
+            .default_pos(ctx.screen_rect().center())
+            .pivot(egui::Align2::CENTER_CENTER)
+            .resizable(false)
+            .collapsible(false)
+            .show(ctx, |ui| {
+                ui.set_width(NT_W);
+                self.notices_ui(ui, &mut pick, &mut reload);
+            });
+        if let Some(id) = pick {
+            self.nt_sel = Some(id);
+        }
+        if reload {
+            self.load_notices();
+        }
+        if !open {
+            self.nt_open = false;
+        }
+    }
+
+    /// 공지 창 안: 왼쪽 목록(고정·날짜·제목), 오른쪽 본문
+    fn notices_ui(&self, ui: &mut Ui, pick: &mut Option<u64>, reload: &mut bool) {
+        let p = self.pal;
+        let loading = self.nt_rx.is_some();
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("업데이트·점검 소식").size(12.5).color(p.muted));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.add_enabled(!loading, egui::Button::new(if loading { "불러오는 중…" } else { "새로 고침" })).clicked() {
+                    *reload = true;
+                }
+            });
+        });
+        ui.add_space(4.0);
+        let center = |ui: &mut Ui, text: &str, color: Color32| {
+            ui.allocate_ui(egui::vec2(NT_W, NT_H), |ui| {
+                ui.set_min_size(egui::vec2(NT_W, NT_H));
+                ui.centered_and_justified(|ui| {
+                    ui.label(RichText::new(text).size(13.5).color(color));
+                });
+            });
+        };
+        let list = match (&self.nt_list, &self.nt_err) {
+            (Some(list), _) if !list.is_empty() => list,
+            (_, Some(e)) => return center(ui, e, p.muted),
+            (None, None) => return center(ui, "불러오는 중…", p.muted),
+            _ => return center(ui, "아직 공지가 없어요", p.muted),
+        };
+        let sel = self.nt_sel.and_then(|id| list.iter().find(|n| n.id == id)).or(list.first());
+        ui.horizontal_top(|ui| {
+            // 왼쪽 목록
+            ui.allocate_ui_with_layout(egui::vec2(NT_LIST_W, NT_H), egui::Layout::top_down(egui::Align::Min), |ui| {
+                ui.set_min_size(egui::vec2(NT_LIST_W, NT_H));
+                egui::ScrollArea::vertical().id_salt("nt_list").max_height(NT_H).auto_shrink([false, false]).show(ui, |ui| {
+                    let title_font = egui::FontId::proportional(13.5);
+                    let bold = theme::bold(13.5);
+                    let small = egui::FontId::proportional(11.5);
+                    for n in list {
+                        let (rect, resp) = ui.allocate_exact_size(egui::vec2(NT_LIST_W - 12.0, 46.0), egui::Sense::click());
+                        let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+                        let painter = ui.painter();
+                        let chosen = sel.is_some_and(|s| s.id == n.id);
+                        if chosen {
+                            painter.rect_filled(rect, 4.0, p.select);
+                        } else if resp.hovered() {
+                            painter.rect_filled(rect, 4.0, p.hover);
+                        }
+                        painter.line_segment([rect.left_bottom(), rect.right_bottom()], egui::Stroke::new(1.0f32, p.line));
+                        let mut x = rect.left() + 8.0;
+                        let y1 = rect.top() + 14.0;
+                        if n.pinned {
+                            let g = painter.text(egui::pos2(x, y1), egui::Align2::LEFT_CENTER, "고정", theme::bold(12.0), p.wine);
+                            x = g.right() + 6.0;
+                        }
+                        if n.id > self.nt_seen_before {
+                            let g = painter.text(egui::pos2(x, y1), egui::Align2::LEFT_CENTER, "새", theme::bold(12.0), NT_DOT);
+                            x = g.right() + 6.0;
+                        }
+                        let f = if n.pinned { bold.clone() } else { title_font.clone() };
+                        let t = fit_text(ui, &n.title, &f, rect.right() - x - 6.0);
+                        painter.with_clip_rect(rect).text(egui::pos2(x, y1), egui::Align2::LEFT_CENTER, t, f, p.ink);
+                        let date = feedback::short_time(&n.created_at);
+                        painter.text(egui::pos2(rect.left() + 8.0, rect.top() + 34.0), egui::Align2::LEFT_CENTER, date, small.clone(), p.muted);
+                        if resp.clicked() {
+                            *pick = Some(n.id);
+                        }
+                    }
+                });
+            });
+            ui.separator();
+            // 오른쪽 본문
+            ui.allocate_ui_with_layout(egui::vec2(NT_W - NT_LIST_W - 16.0, NT_H), egui::Layout::top_down(egui::Align::Min), |ui| {
+                ui.set_min_size(egui::vec2(NT_W - NT_LIST_W - 16.0, NT_H));
+                let Some(n) = sel else {
+                    return;
+                };
+                ui.vertical(|ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        if n.pinned {
+                            ui.label(RichText::new("[고정]").font(theme::bold(15.0)).color(p.wine));
+                        }
+                        ui.label(RichText::new(&n.title).font(theme::bold(15.0)).color(p.ink));
+                    });
+                    let mut meta = feedback::short_time(&n.created_at);
+                    if n.edited() {
+                        meta.push_str(&format!(" · 고침 {}", feedback::short_time(&n.updated_at)));
+                    }
+                    ui.label(RichText::new(meta).size(12.0).color(p.muted));
+                    ui.separator();
+                    egui::ScrollArea::vertical().id_salt(("nt_body", n.id)).max_height(NT_H - 64.0).auto_shrink([false, false]).show(ui, |ui| {
+                        for line in n.body.lines() {
+                            if line.trim().is_empty() {
+                                ui.add_space(8.0);
+                                continue;
+                            }
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing.x = 0.0;
+                                for (text, is_link) in notices::link_spans(line) {
+                                    if is_link {
+                                        let r = ui
+                                            .link(RichText::new(&text).size(13.5).color(p.wine))
+                                            .on_hover_text(&text)
+                                            .on_hover_cursor(egui::CursorIcon::PointingHand);
+                                        if r.clicked() {
+                                            let _ = webbrowser::open(&text);
+                                        }
+                                    } else {
+                                        ui.add(egui::Label::new(RichText::new(&text).size(13.5).color(p.ink)).wrap());
+                                    }
+                                }
+                            });
+                        }
+                    });
+                });
             });
         });
     }
@@ -4563,7 +4807,25 @@ impl App {
         let board_shot = std::env::var("MABIMML_SHOT_FEEDBACK").is_ok_and(|v| v == "board");
         let edit_shot = std::env::var_os("MABIMML_SHOT_EDIT").is_some();
         let audio_shot = std::env::var_os("MABIMML_SHOT_AUDIO").is_some();
+        let notice_shot = std::env::var_os("MABIMML_SHOT_NOTICES").is_some();
         match step {
+            // 시험용: 공지사항 (시험 서버 MABIMML_NOTICES_URL, 빈 설정 MABIMML_CONFIG 로) 버튼 빨간 점 → 게시판 창
+            0 if notice_shot => {
+                if self.nt_rx.is_some() {
+                    again = true;
+                }
+                wait_ms = 500;
+            }
+            1 if notice_shot => shot = Some("공지_1_버튼_빨간점.png"),
+            2 if notice_shot => {
+                self.open_notices();
+                // 링크가 든 공지를 오른쪽에 (없으면 맨 위)
+                let pick = self.nt_list.as_ref().and_then(|l| l.iter().find(|n| n.body.contains("http")).or(l.first())).map(|n| n.id);
+                self.nt_sel = pick;
+                wait_ms = 1500;
+            }
+            3 if notice_shot => shot = Some("공지_2_게시판_창.png"),
+            4 if notice_shot => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
             // 시험용: 음원·유튜브 채보 창
             0 if audio_shot => {
                 self.yt_open = true;
@@ -4941,6 +5203,7 @@ impl eframe::App for App {
         self.direct_window(ctx);
         self.yt_window(ctx);
         self.feedback_window(ctx);
+        self.notices_window(ctx);
         self.loading_window(ctx);
         self.download_window(ctx);
         self.dialogs_ui(ctx);
