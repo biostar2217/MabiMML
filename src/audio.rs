@@ -40,11 +40,11 @@ pub enum AudioMode {
     ServerOst,
     /// 리듬게임곡 고품질: 밴드 곡 고품질 합주 + Beat This! 박·마디에 맞추기(절반 빠르기 고침) + 신스 리드도 멜로디로
     ServerRhythm,
-    /// 보컬 있음 (자동): 서버 결과로 노래 곡 고품질 / 밴드 곡 / 리듬게임곡 중 알아서 고름.
+    /// 독주용 (자동): 한 사람 악보(멜로디·화음·베이스), 피아노 독주면 피아노 곡(내 PC).
     /// 서버가 안 되면 내 PC 노래 방식으로 (audio_auto.rs)
     Auto,
-    /// 보컬 없음 (자동): 서버 결과로 OST 고품질 / 리듬게임곡 / 피아노 곡(내 PC) 중 알아서 고름.
-    /// 서버가 안 되면 내 PC 일반 방식으로 (audio_auto.rs)
+    /// 합주용 (자동): 서버 결과로 밴드 곡 / 리듬게임곡 / OST / 피아노 곡(내 PC) 중 알아서 골라 악기별 합주로.
+    /// 서버가 안 되면 내 PC 원곡 악기 유지 방식으로 (audio_auto.rs)
     AutoInst,
 }
 
@@ -61,7 +61,7 @@ impl AudioMode {
         AudioMode::ServerRhythm,
         AudioMode::General,
     ];
-    /// 보컬 있음/없음만 고르는 자동 방식
+    /// 독주용/합주용만 고르는 자동 방식
     pub fn is_auto(self) -> bool {
         matches!(self, AudioMode::Auto | AudioMode::AutoInst)
     }
@@ -79,8 +79,8 @@ impl AudioMode {
             AudioMode::ServerBand => "밴드 곡 고품질 합주 (서버 + 내 PC)",
             AudioMode::ServerOst => "OST 고품질 (서버 + 내 PC)",
             AudioMode::ServerRhythm => "리듬게임곡 고품질 (서버 + 내 PC)",
-            AudioMode::Auto => "보컬 있음 (자동)",
-            AudioMode::AutoInst => "보컬 없음 (자동)",
+            AudioMode::Auto => "독주용 (자동)",
+            AudioMode::AutoInst => "합주용 (자동)",
         }
     }
     pub fn key(self) -> &'static str {
@@ -165,7 +165,7 @@ pub const MODEL_CREDITS: &str = "음원 채보 기능은 아래 모델·도구�
 • 박·마디: Beat This! 소형 (CPJKU, ISMIR 2024), MIT. ONNX: beat-this-rs (MIT).\n\
 • 실행기: Microsoft ONNX Runtime 1.24 (MIT), Visual C++ 재배포 런타임.\n\
 • 유튜브 받기: yt-dlp (Unlicense), 처음 쓸 때 공식 GitHub에서 받음.\n\
-• 고품질(서버) 중간 품질·고품질: MuScriptor medium·large (Kyutai × Mirelo, 2026). 코드 MIT, 가중치 CC BY-NC 4.0. 채보 서버에서 실행. 보낸 음원과 결과는 전달 뒤 서버에서 지움.\n\n\
+• 고품질(서버) 중간 품질·고품질: MuScriptor medium·large (Kyutai × Mirelo, 2026, 코드 MIT, 가중치 CC BY-NC 4.0) + 노래 곡 멜로디는 SheetSage2 (m-a-p, CC BY-NC 4.0) + MERT-v2 (CC BY-NC 4.0). 채보 서버에서 실행. 보낸 음원과 결과는 전달 뒤 서버에서 지움.\n\n\
 이 앱은 무료·비상업 프로그램입니다. 각 모델의 저작권은 원 저작자에게 있습니다.";
 
 /// (파일 이름, 바이트 수)

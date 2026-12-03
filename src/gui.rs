@@ -4412,14 +4412,14 @@ impl App {
         // 원곡 크기 흐름으로 정한 세기를 v값으로 (12-02 남븝님: 파트·구간마다 알아서)
         self.other.volume = VOLUME_LABELS[0].0.into();
         match self.audio_mode {
-            crate::audio::AudioMode::SongInst | crate::audio::AudioMode::ServerBand | crate::audio::AudioMode::ServerOst | crate::audio::AudioMode::ServerRhythm => {
+            crate::audio::AudioMode::SongInst | crate::audio::AudioMode::ServerBand | crate::audio::AudioMode::ServerOst | crate::audio::AudioMode::ServerRhythm | crate::audio::AudioMode::AutoInst => {
                 self.saved.ensemble = true;
                 self.saved.ensemble_by = ENSEMBLE_BY[1].into();
                 self.saved.drums = true;
                 // 인원을 정해 두었으면 악기를 합쳐 베이스가 다른 악기에 묻히므로 음원 합주는 '자동'(악기마다 한 명)
                 self.saved.players = PLAYER_CHOICES[0].into();
             }
-            crate::audio::AudioMode::Song | crate::audio::AudioMode::Server | crate::audio::AudioMode::Auto | crate::audio::AudioMode::AutoInst => self.saved.ensemble = false,
+            crate::audio::AudioMode::Song | crate::audio::AudioMode::Server | crate::audio::AudioMode::Auto => self.saved.ensemble = false,
             _ => {}
         }
     }
@@ -4480,8 +4480,8 @@ impl App {
             use crate::audio::AudioMode as M;
             // 곡 종류부터 고르게 (이름 · 어디서 · 설명)
             let rows: [(M, &str, &str); 10] = [
-                (M::Auto, "보컬 있음 (추천)", "노래가 있는 곡 · 밴드·빠른 곡인지 알아서 보고 멜로디·코드 악보로 · 서버를 못 쓰면 내 PC 노래 방식 · 고품질 횟수에 세요"),
-                (M::AutoInst, "보컬 없음 (추천)", "연주곡·OST·피아노 곡 · 빠른 곡·피아노 독주인지 알아서 보고 맞는 방식으로 · 서버를 못 쓰면 내 PC 일반 방식 · 고품질 횟수에 세요"),
+                (M::Auto, "독주용 (추천)", "혼자 연주할 악보 · 멜로디·화음·베이스 한 사람 3파트로 · 피아노 독주면 피아노 모델로 · 서버를 못 쓰면 내 PC 방식 · 서버 횟수에 세요"),
+                (M::AutoInst, "합주용 (추천)", "여럿이 연주할 악보 · 멜로디·반주·베이스·드럼을 악기별로 · 노래·밴드·OST·빠른 곡인지 알아서 · 서버를 못 쓰면 내 PC 방식 · 서버 횟수에 세요"),
                 (M::Server, "노래 곡 · 고품질 (서버)", "멜로디·코드 악보를 깔끔하게 만들어요 · 6분까지 · 박은 내 PC에서 보정(처음 한 번 약 35MB 받음, 못 받으면 서버 박)"),
                 (M::ServerBand, "밴드 곡 · 고품질 합주 (서버 + 내 PC)", "멜로디·코드는 서버, 베이스·드럼은 내 PC에서 나눠 악기별 합주로 · 고품질 횟수에 같이 세요"),
                 (M::ServerOst, "OST · 고품질 합주 (서버 + 내 PC)", "보컬 없는 곡: 주선율을 악기 소리에서도 찾아 멜로디·반주·베이스 합주로 · 고품질 횟수에 같이 세요"),
@@ -4518,7 +4518,7 @@ impl App {
                     }
                 }
             }
-            // 보컬 있음/없음만 고르면 그 안에서 알맞은 방식을 알아서 (남븝님 12-03: '자동' 대신)
+            // 독주용/합주용만 고르면 그 안에서 알맞은 방식을 알아서 (남븝님 12-03: 보컬 있음/없음 대신)
             let (autos, manual) = rows.split_at(2);
             for &(m, name, desc) in autos {
                 ui.horizontal(|ui| {

@@ -1,11 +1,11 @@
-//! 음원 채보 '보컬 있음 / 보컬 없음' 자동 방식과 6분 넘는 곡의 구간 고르기.
+//! 음원 채보 '독주용 / 합주용' 자동 방식과 6분 넘는 곡의 구간 고르기.
 //!
-//! 사용자는 보컬이 있는지만 고르고, 서버에 한 번만 보내(반주 정보까지) 받은 소리 비율·빠르기로 그 안에서 방식을 고른다.
-//! - 보컬 있음: 빠르고 드럼이 세면 리듬게임곡, 드럼·베이스·기타가 다 들리면 밴드 곡, 그 밖은 노래 곡 고품질(한 사람 악보)
-//! - 보컬 없음: 빠르고 드럼이 세면 리듬게임곡, 피아노 독주면 피아노 곡(내 PC), 그 밖은 OST 고품질
+//! 사용자는 혼자 칠지 여럿이 칠지만 고르고, 서버에 한 번만 보내(반주 정보까지) 받은 소리 비율·빠르기로 그 안에서 방식을 고른다.
+//! - 독주용: 피아노 독주면 피아노 곡(내 PC), 그 밖은 한 사람 악보(멜로디·화음·베이스)
+//! - 합주용: 빠르고 드럼이 세면 리듬게임곡, 노래가 있으면 밴드 곡, 피아노 독주면 피아노 곡, 그 밖은 OST 합주
 //!
 //! 모든 채보는 server_result 의 기억(마지막 결과 하나)을 써서 서버에 다시 보내지 않는다.
-//! 서버가 안 되면(횟수 다 씀, 꺼짐 등) 내 PC 방식으로 넘어간다: 보컬 있음은 노래 방식, 보컬 없음은 일반 (convert::load_song).
+//! 서버가 안 되면(횟수 다 씀, 꺼짐 등) 내 PC 방식으로 넘어간다: 독주용은 노래(멜로디 라인 유지), 합주용은 원곡 악기 유지 (convert::load_song).
 //!
 //! 구간 고르기: 6분 넘는 곡은 크로마 자기 유사도로 되풀이 길이(45~300초)를 찾아 한 바퀴만 추천,
 //! 못 찾으면 앞 6분. 고른 구간은 trim_to_wav 로 임시 WAV 를 만들어 그 파일을 채보한다.
@@ -59,14 +59,8 @@ pub enum AutoOut {
     Local(crate::audio::AudioMode),
 }
 
-/// 보컬 비율이 이 이상이면 노래가 뚜렷함 (사용자가 '보컬 없음'을 골랐을 때 알림만)
-const VOCAL_SONG: f64 = 0.12;
-/// 이 아래면 노래가 거의 없음 (사용자가 '보컬 있음'을 골랐을 때 알림만)
+/// 보컬 비율이 이 이상이면 노래가 있는 곡 (합주용: 밴드 곡 / 아니면 OST)
 const VOCAL_FEW: f64 = 0.03;
-/// 밴드: 드럼·베이스·기타가 모두 이만큼은 들릴 때
-const BAND_DRUMS: f64 = 0.10;
-const BAND_BASS: f64 = 0.06;
-const BAND_GUITAR: f64 = 0.08;
 /// 리듬게임곡: 드럼이 이만큼 들리고, 빠르기가 RHYTHM_BPM 이상이거나 킥·스네어가 초당 RHYTHM_HITS 번 이상
 const RHYTHM_DRUMS: f64 = 0.10;
 const RHYTHM_BPM: f64 = 160.0;
@@ -160,41 +154,45 @@ fn rhythm_why(res: &Value, sh: &Shares) -> Option<String> {
     }
 }
 
-/// 사용자가 고른 '보컬 있음 / 없음' 안에서 서버 결과로 알맞은 방식을 고른다
-pub fn pick_route(res: &Value, vocal: bool) -> AutoPick {
+/// 노래가 있는 곡인지: 서버가 잰 보컬 비율, 모르면 멜로디 트랙 이름(Vocal/Ins)으로
+fn has_vocal(res: &Value, sh: Option<&Shares>) -> bool {
+    match sh {
+        Some(s) => s.vocals >= VOCAL_FEW,
+        None => melody_track_counts(res).is_some_and(|(v, i)| v > i),
+    }
+}
+
+/// 사용자가 고른 '독주용 / 합주용' 안에서 서버 결과로 알맞은 방식을 고른다 (남븝님 12-03: 보컬 있음/없음 대신).
+/// 독주용: 피아노 독주면 피아노 곡(내 PC), 그 밖은 한 사람 악보(멜로디·화음·베이스).
+/// 합주용: 빠르고 드럼이 세면 리듬게임곡, 노래가 있으면 밴드 곡, 피아노 독주면 피아노 곡, 그 밖은 OST 합주
+pub fn pick_route(res: &Value, ensemble: bool) -> AutoPick {
     let sh = shares(res);
-    let pick = |route: AutoRoute, what: &str, why: String| AutoPick { route, why: format!("자동({}): {} ({})", if vocal { "보컬 있음" } else { "보컬 없음" }, what, why) };
+    let pick = |route: AutoRoute, what: &str, why: String| AutoPick { route, why: format!("자동({}): {} ({})", if ensemble { "합주용" } else { "독주용" }, what, why) };
+    if let Some(s) = &sh {
+        if s.piano >= PIANO_SOLO && s.drums < PIANO_REST && s.bass < PIANO_REST && s.vocals < PIANO_REST {
+            return pick(AutoRoute::Piano, "피아노 독주라 피아노 곡(내 PC)으로", format!("피아노 {}", pct(s.piano)));
+        }
+    }
+    if !ensemble {
+        let why = sh.map(|s| format!("보컬 {}", pct(s.vocals))).unwrap_or_else(|| "곡 소리 비율을 받지 못함".into());
+        return pick(AutoRoute::Song, "한 사람 악보(멜로디·화음·베이스)로", why);
+    }
+    let vocal = has_vocal(res, sh.as_ref());
     let Some(sh) = sh else {
-        // 소리 비율을 모르면 기본 방식으로
+        // 소리 비율을 모르면 노래 유무로만
         return if vocal {
-            pick(AutoRoute::Song, "노래 곡 고품질로", "곡 소리 비율을 받지 못함".into())
+            pick(AutoRoute::Band, "노래 곡이라 밴드 곡 합주로", "곡 소리 비율을 받지 못함".into())
         } else {
-            pick(AutoRoute::Ost, "연주곡(OST) 고품질로", "곡 소리 비율을 받지 못함".into())
+            pick(AutoRoute::Ost, "연주곡이라 OST 합주로", "곡 소리 비율을 받지 못함".into())
         };
     };
     if let Some(why) = rhythm_why(res, &sh) {
-        return pick(AutoRoute::Rhythm, "빠른 곡이라 리듬게임곡 고품질로", why);
+        return pick(AutoRoute::Rhythm, "빠른 곡이라 리듬게임곡 합주로", why);
     }
     if vocal {
-        if sh.drums >= BAND_DRUMS && sh.bass >= BAND_BASS && sh.guitar >= BAND_GUITAR {
-            return pick(AutoRoute::Band, "밴드 곡 고품질로", format!("드럼 {}, 베이스 {}, 기타 {}", pct(sh.drums), pct(sh.bass), pct(sh.guitar)));
-        }
-        return pick(AutoRoute::Song, "노래 곡 고품질로", format!("보컬 {}", pct(sh.vocals)));
+        return pick(AutoRoute::Band, "노래 곡이라 밴드 곡 합주로", format!("보컬 {}, 드럼 {}, 베이스 {}", pct(sh.vocals), pct(sh.drums), pct(sh.bass)));
     }
-    if sh.piano >= PIANO_SOLO && sh.drums < PIANO_REST && sh.bass < PIANO_REST && sh.vocals < PIANO_REST {
-        return pick(AutoRoute::Piano, "피아노 독주라 피아노 곡(내 PC)으로", format!("피아노 {}", pct(sh.piano)));
-    }
-    pick(AutoRoute::Ost, "연주곡(OST) 고품질로", format!("보컬 {}, 드럼 {}", pct(sh.vocals), pct(sh.drums)))
-}
-
-/// 고른 것과 서버가 들은 것이 크게 다르면 알림 (고른 대로 채보는 함)
-fn vocal_mismatch(res: &Value, vocal: bool) -> Option<String> {
-    let frac = melody_track_counts(res).filter(|(v, i)| v + i > 0).map(|(v, i)| v as f64 / (v + i) as f64);
-    match shares(res).map(|s| s.vocals) {
-        Some(s) if vocal && s < VOCAL_FEW && frac.map_or(true, |f| f < 0.1) => Some(format!("참고: '보컬 있음'을 골랐지만 서버가 잰 보컬이 {}로 거의 없어요. 결과가 이상하면 '보컬 없음'으로 다시 해 보세요", pct(s))),
-        Some(s) if !vocal && s >= VOCAL_SONG => Some(format!("참고: '보컬 없음'을 골랐지만 서버가 잰 보컬이 {}예요. 결과가 이상하면 '보컬 있음'으로 다시 해 보세요", pct(s))),
-        _ => None,
-    }
+    pick(AutoRoute::Ost, "연주곡이라 OST 합주로", format!("보컬 {}, 드럼 {}", pct(sh.vocals), pct(sh.drums)))
 }
 
 static LAST_ROUTE: std::sync::Mutex<Option<AutoRoute>> = std::sync::Mutex::new(None);
@@ -217,7 +215,7 @@ pub fn is_too_long(err: &str) -> bool {
 
 /// 자동 방식 채보: 서버 결과를 한 번 받아(반주 정보 포함) 보컬 있음/없음 안에서 알맞은 방식을 고른 뒤 그 방식으로 채보.
 /// 고른 방식은 모두 같은 서버 결과(기억)를 써서 서버에 다시 보내지 않는다
-pub fn transcribe_auto(path: &str, vocal: bool, prog: Option<&Arc<Progress>>, log: Log) -> Result<AutoOut, AutoErr> {
+pub fn transcribe_auto(path: &str, ensemble: bool, prog: Option<&Arc<Progress>>, log: Log) -> Result<AutoOut, AutoErr> {
     let say = |m: &str| {
         if let Some(l) = log {
             l(m);
@@ -238,11 +236,8 @@ pub fn transcribe_auto(path: &str, vocal: bool, prog: Option<&Arc<Progress>>, lo
             return Err(AutoErr::Fallback(e));
         }
     };
-    let pick = pick_route(&res, vocal);
+    let pick = pick_route(&res, ensemble);
     say(&pick.why);
-    if let Some(m) = vocal_mismatch(&res, vocal) {
-        say(&m);
-    }
     set_route(Some(pick.route));
     let song = |why: &str| {
         say(&format!("자동: {} 서버 멜로디·코드로 만듭니다", why));
@@ -670,31 +665,30 @@ mod tests {
         let r = |bpm: f64, v: f64, b: f64, d: f64, g: f64, p: f64| {
             json!({"bpm": bpm, "transcription_mid_b64": fake_mid(&[("Vocal", 100)]), "backing": {"share": {"vocals": v, "bass": b, "drums": d, "guitar": g, "piano": p, "other": 0.2}}})
         };
-        // 보컬 있음: 발라드 → 노래 곡, 밴드 → 밴드, 빠르고 드럼 셈 → 리듬게임곡
-        assert_eq!(pick_route(&r(80.0, 0.4, 0.1, 0.05, 0.0, 0.2), true).route, R::Song);
-        assert_eq!(pick_route(&r(128.0, 0.3, 0.12, 0.2, 0.15, 0.0), true).route, R::Band);
+        // 독주용: 피아노 독주 → 피아노, 그 밖(빠른 곡·밴드 곡 포함) → 한 사람 악보
+        assert_eq!(pick_route(&r(80.0, 0.4, 0.1, 0.05, 0.0, 0.2), false).route, R::Song);
+        assert_eq!(pick_route(&r(180.0, 0.3, 0.12, 0.2, 0.15, 0.0), false).route, R::Song);
+        assert_eq!(pick_route(&r(100.0, 0.0, 0.1, 0.1, 0.05, 0.3), false).route, R::Song);
+        assert_eq!(pick_route(&r(90.0, 0.0, 0.01, 0.0, 0.0, 0.85), false).route, R::Piano);
+        let p = pick_route(&json!({}), false);
+        assert_eq!(p.route, R::Song);
+        assert!(p.why.contains("독주용"), "{}", p.why);
+        // 합주용: 빠르고 드럼 셈 → 리듬게임곡, 노래 → 밴드, 연주곡 → OST, 피아노 독주 → 피아노
         let p = pick_route(&r(180.0, 0.3, 0.12, 0.2, 0.15, 0.0), true);
         assert_eq!(p.route, R::Rhythm, "{:?}", p);
-        assert!(p.why.contains("보컬 있음"), "{}", p.why);
-        // 기타가 거의 없는 곡은 밴드가 아님
-        assert_eq!(pick_route(&r(120.0, 0.3, 0.2, 0.2, 0.01, 0.1), true).route, R::Song);
-        // 보컬 없음: 피아노 독주 → 피아노, 빠른 곡 → 리듬게임곡, 그 밖 → OST
-        assert_eq!(pick_route(&r(90.0, 0.0, 0.01, 0.0, 0.0, 0.85), false).route, R::Piano);
-        assert_eq!(pick_route(&r(175.0, 0.0, 0.1, 0.25, 0.05, 0.1), false).route, R::Rhythm);
-        assert_eq!(pick_route(&r(100.0, 0.0, 0.1, 0.1, 0.05, 0.3), false).route, R::Ost);
+        assert!(p.why.contains("합주용"), "{}", p.why);
+        assert_eq!(pick_route(&r(80.0, 0.4, 0.1, 0.05, 0.0, 0.2), true).route, R::Band);
+        assert_eq!(pick_route(&r(100.0, 0.0, 0.1, 0.1, 0.05, 0.3), true).route, R::Ost);
+        assert_eq!(pick_route(&r(90.0, 0.0, 0.01, 0.0, 0.0, 0.85), true).route, R::Piano);
         // 서버 빠르기가 절반(90)으로 잡혀도 킥·스네어가 촘촘하면 리듬게임곡
         let mut fast = r(90.0, 0.0, 0.1, 0.25, 0.05, 0.1);
         let hits: Vec<Value> = (0..240).map(|i| json!([i as f64 * 0.25, if i % 2 == 0 { 36 } else { 38 }, 100])).collect();
         fast["backing"]["drums"] = json!(hits);
-        assert_eq!(pick_route(&fast, false).route, R::Rhythm);
-        // 소리 비율이 없으면 기본 방식
-        assert_eq!(pick_route(&json!({}), true).route, R::Song);
-        assert_eq!(pick_route(&json!({}), false).route, R::Ost);
-        assert_eq!(pick_route(&json!({"backing": {"error": "x", "share": {"vocals": 0.0, "piano": 0.9}}}), false).route, R::Ost);
-        // 고른 것과 서버가 들은 것이 크게 다르면 알림만
-        assert!(vocal_mismatch(&r(100.0, 0.4, 0.1, 0.1, 0.0, 0.0), false).is_some());
-        assert!(vocal_mismatch(&json!({"transcription_mid_b64": fake_mid(&[("Ins", 100)]), "backing": {"share": {"vocals": 0.0}}}), true).is_some());
-        assert!(vocal_mismatch(&r(100.0, 0.4, 0.1, 0.1, 0.0, 0.0), true).is_none());
+        assert_eq!(pick_route(&fast, true).route, R::Rhythm);
+        // 소리 비율이 없으면 멜로디 트랙 이름(Vocal/Ins)으로 노래 유무
+        assert_eq!(pick_route(&json!({"transcription_mid_b64": fake_mid(&[("Vocal", 100)])}), true).route, R::Band);
+        assert_eq!(pick_route(&json!({"transcription_mid_b64": fake_mid(&[("Ins", 100)])}), true).route, R::Ost);
+        assert_eq!(pick_route(&json!({"backing": {"error": "x", "share": {"vocals": 0.0, "piano": 0.9}}}), true).route, R::Ost);
     }
 
     #[test]
