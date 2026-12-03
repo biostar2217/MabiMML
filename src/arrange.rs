@@ -305,6 +305,43 @@ pub fn raise_low_notes(notes: &[Note]) -> (Vec<Note>, Vec<f64>) {
     (out, moved)
 }
 
+/// 음원 채보용 (12-03): LOW_LIMIT 아래 음을 하나씩 올리면 베이스·선율이 지그재그가 되므로,
+/// 한 박 넘게 쉬는 곳으로 나눈 프레이즈에 낮은 음이 있으면 그 프레이즈를 통째로 한 옥타브씩 올린다
+/// (프레이즈 안 음정은 그대로). 돌려주는 것은 raise_low_notes 와 같음
+pub fn raise_low_phrases(notes: &[Note]) -> (Vec<Note>, Vec<f64>) {
+    let mut idx: Vec<usize> = (0..notes.len()).collect();
+    idx.sort_by(|a, b| notes[*a].start.total_cmp(&notes[*b].start));
+    let mut out = notes.to_vec();
+    let mut moved = Vec::new();
+    let mut phrase: Vec<usize> = Vec::new();
+    let mut last_end = f64::NEG_INFINITY;
+    let mut flush = |ph: &mut Vec<usize>, out: &mut Vec<Note>, moved: &mut Vec<f64>| {
+        if let Some(low) = ph.iter().map(|i| out[*i].pitch).min() {
+            if low < LOW_LIMIT {
+                let mut k = 0;
+                while low + k < LOW_LIMIT {
+                    k += 12;
+                }
+                for i in ph.iter() {
+                    moved.push(out[*i].start);
+                    let p = out[*i].pitch + k;
+                    out[*i] = out[*i].with_pitch(p);
+                }
+            }
+        }
+        ph.clear();
+    };
+    for i in idx {
+        if !phrase.is_empty() && notes[i].start - last_end > crate::model::Q + 1e-6 {
+            flush(&mut phrase, &mut out, &mut moved);
+        }
+        last_end = if phrase.is_empty() { notes[i].end } else { last_end.max(notes[i].end) };
+        phrase.push(i);
+    }
+    flush(&mut phrase, &mut out, &mut moved);
+    (out, moved)
+}
+
 fn bisect_right(lst: &[f64], x: f64) -> usize {
     lst.partition_point(|&v| v <= x)
 }
@@ -435,4 +472,23 @@ pub fn remove_unison_clashes(parts: &[Vec<Note>]) -> (Vec<Vec<Note>>, usize) {
         result[k] = keep;
     }
     (result, removed)
+}
+
+#[cfg(test)]
+mod low_phrase_tests {
+    use super::*;
+
+    fn n(s: f64, p: i64) -> Note {
+        Note { start: s, end: s + 48.0, pitch: p, vel: 80.0, hold: 0.0, key_end: 0.0 }
+    }
+
+    #[test]
+    fn whole_phrase_lifted_keeps_intervals() {
+        // 한 프레이즈 안 38(아래 한계 밑)·43·45 → 통째로 +12, 쉼 뒤 프레이즈는 그대로
+        let v = vec![n(0.0, 43.0 as i64), n(48.0, 38), n(96.0, 45), n(400.0, 50)];
+        let (out, moved) = raise_low_phrases(&v);
+        let ps: Vec<i64> = out.iter().map(|x| x.pitch).collect();
+        assert_eq!(ps, vec![55, 50, 57, 50]);
+        assert_eq!(moved.len(), 3);
+    }
 }

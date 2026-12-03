@@ -780,7 +780,8 @@ pub fn arrange_players(song: &Song, opts: &Options, players: usize, warnings: &m
         let v: Vec<Note> = qmap[&i].iter().map(|n| n.with_pitch(fold_pitch(n.pitch + opts.transpose + offset))).collect();
         qmap.insert(i, v);
         if opts.low_limit && range.is_none() {
-            let (lowered, moved) = raise_low_notes(&qmap[&i]);
+            // 음원 채보는 프레이즈째 (음 하나씩 접으면 지그재그), 그 밖은 예전처럼 음 하나씩
+            let (lowered, moved) = if song.source == SOURCE_AUDIO { crate::arrange::raise_low_phrases(&qmap[&i]) } else { raise_low_notes(&qmap[&i]) };
             raised.extend(moved);
             if lift {
                 qmap.insert(i, lowered);
