@@ -841,8 +841,46 @@ fn snap_backing(grid: &Grid, bass: &[ANote], hits: &[(f64, f64, u8)]) -> (Vec<AN
         }
         line.push(n);
     }
+    let line = tidy_line(line, BASS_LO, BASS_HI, q);
     let (d, steady) = drum_groove(grid, hits, false);
     (line, d, steady)
+}
+
+/// 베이스 음역: o2e(40) ~ o3b(59). 더 낮은 음은 마비노기가 못 내 옥타브를 올리면서 앞뒤 음과 크게 벌어졌음
+const BASS_LO: u8 = 40;
+const BASS_HI: u8 = 59;
+
+/// 옥타브 접기: 음이름은 그대로 두고 lo..=hi 안으로
+fn fold_pitch(p: u8, lo: u8, hi: u8) -> u8 {
+    let mut p = p as i32;
+    while p < lo as i32 {
+        p += 12;
+    }
+    while p > hi as i32 && p - 12 >= lo as i32 {
+        p -= 12;
+    }
+    p.clamp(0, 127) as u8
+}
+
+/// 한 줄(베이스 등)을 바로 연주할 만하게: 음역 안으로 접고, 앞뒤 음과 모두 7반음 넘게 떨어진 16분 이하 음(튀는 잔음)은 빼고
+/// 앞 음을 그 자리까지 늘린다. (12-03 제보 '기타리스트': 베이스 음의 55%가 16분 이하, 튀는 음 27개)
+fn tidy_line(notes: Vec<ANote>, lo: u8, hi: u8, q: f64) -> Vec<ANote> {
+    let mut v: Vec<ANote> = notes.into_iter().map(|n| ANote { pitch: fold_pitch(n.pitch, lo, hi), ..n }).collect();
+    let mut i = 1;
+    while i + 1 < v.len() {
+        let (a, b, c) = (v[i - 1], v[i], v[i + 1]);
+        let spike = (b.pitch as i32 - a.pitch as i32).abs() > 7 && (b.pitch as i32 - c.pitch as i32).abs() > 7 && b.end - b.start <= q * 1.01;
+        if spike {
+            // 붙어 있던 앞 음만 늘린다 (쉼 뒤의 음이었으면 쉼으로 둠)
+            if (v[i - 1].end - b.start).abs() < q * 0.5 {
+                v[i - 1].end = b.end.min(c.start);
+            }
+            v.remove(i);
+        } else {
+            i += 1;
+        }
+    }
+    v
 }
 
 /// 드럼 소리는 큰데 리듬이 어수선할 때: 소리 나는 마디마다 곡의 기본 리듬만 친다
@@ -1315,9 +1353,12 @@ fn ost_harmony(poly: &[ANote], melody: &[ANote], chords: &[ANote], grid: &Grid) 
         i = j;
     }
     let chord_at = |t: f64| spans.iter().find(|s| s.0 <= t + 1e-9 && s.1 > t + 1e-9).map(|s| &s.2);
-    // 긴 음은 코드가 바뀌는 곳에서 나눠 조각마다 따로 본다
-    let mut pieces: Vec<ANote> = Vec::with_capacity(poly.len());
-    for n in poly.iter().filter(|n| (43..=84).contains(&n.pitch)) {
+    // 긴 음은 코드가 바뀌는 곳에서 나눠 조각마다 따로 본다.
+    // 음은 G3~E5 안으로 접는다: 원곡 여러 악기의 음이 세 옥타브 넘게 퍼져 있어 반주가 위아래로 크게 뛰었음
+    // (12-03 제보 '광화수월' OST: 반주 튀는 음 28개, 옥타브 넘는 도약 17%)
+    let folded: Vec<ANote> = poly.iter().filter(|n| (43..=84).contains(&n.pitch)).map(|n| ANote { pitch: fold_pitch(n.pitch, 55, 76), ..*n }).collect();
+    let mut pieces: Vec<ANote> = Vec::with_capacity(folded.len());
+    for n in folded.iter() {
         let mut st = n.start;
         for sp in spans.iter().filter(|sp| sp.0 > n.start + 1e-9 && sp.0 < n.end - 1e-9) {
             pieces.push(ANote { start: st, end: sp.0, ..*n });
@@ -1882,12 +1923,25 @@ mod tests {
             poly.push(n(t, t + 0.25, 60)); // C (멜로디와 같은 음이름 → 빠짐)
             poly.push(n(t, t + 0.25, 64)); // E 남음
             poly.push(n(t, t + 0.25, 66)); // F# 코드 밖 → 빠짐
-            poly.push(n(t, t + 0.25, 79)); // 멜로디보다 높음 → 빠짐
+            poly.push(n(t, t + 0.25, 79)); // 멜로디보다 높은 G → G3~E5 로 접혀 67 로 남음
             poly.push(n(t, t + 0.25, 55)); // G 남음
+            poly.push(n(t, t + 0.25, 43)); // 낮은 G → 55 로 접혀 같은 음과 겹침 (한 번만)
         }
         let h = ost_harmony(&poly, &melody, &chords, &g).unwrap();
-        assert!(h.iter().all(|x| x.pitch == 64 || x.pitch == 55));
-        assert_eq!(h.len(), 64);
+        assert!(h.iter().all(|x| x.pitch == 64 || x.pitch == 55 || x.pitch == 67));
+        assert_eq!(h.len(), 96);
+    }
+
+    #[test]
+    fn bass_line_folded_and_despiked() {
+        let n = |s: f64, e: f64, p: u8| ANote { start: s, end: e, pitch: p, vel: 80 };
+        // 0.125초 = 16분 (120 BPM). 가운데 높은 음은 튀는 잔음, 25(C#1)는 접혀 37 → 49
+        let v = tidy_line(vec![n(0.0, 0.5, 43), n(0.5, 0.625, 55), n(0.625, 1.0, 43), n(1.0, 1.5, 25)], BASS_LO, BASS_HI, 0.125);
+        assert_eq!(v.iter().map(|x| x.pitch).collect::<Vec<_>>(), vec![43, 43, 49]);
+        assert!((v[0].end - 0.625).abs() < 1e-9);
+        // 긴 음은 도약이 커도 남김
+        let w = tidy_line(vec![n(0.0, 0.5, 43), n(0.5, 1.0, 55), n(1.0, 1.5, 43)], BASS_LO, BASS_HI, 0.125);
+        assert_eq!(w.len(), 3);
     }
 
     #[test]

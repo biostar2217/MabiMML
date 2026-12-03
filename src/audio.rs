@@ -1462,6 +1462,49 @@ pub fn skyline(mut notes: Vec<ANote>, top: bool) -> Vec<ANote> {
     out.into_iter().filter(|n| n.end - n.start >= 0.08).collect()
 }
 
+/// 노래 곡(멜로디 라인 유지)에서 보컬이 있다고 볼 기준: 보컬 갈래 크기 비율·보컬 음이 울리는 시간 비율
+const VOCAL_MIN_SHARE: f64 = 0.03;
+const VOCAL_MIN_COVER: f64 = 0.15;
+/// 멜로디가 이만큼(초) 넘게 비면 선율 악기 줄로 채운다
+const MELODY_GAP: f64 = 3.0;
+
+/// 멜로디(한 줄)가 gap 초 넘게 쉬는 구간마다 lead 의 음을 넣는다 (구간 앞뒤 0.05초는 비움).
+/// 돌려주는 것: (넣은 음 수, 채운 구간 수). 구간 길이의 30% 넘게 lead 가 울릴 때만 채운다
+fn fill_melody_gaps(mel: &mut Vec<ANote>, lead: &[ANote], secs: f64, gap: f64) -> (usize, usize) {
+    mel.sort_by(|a, b| a.start.total_cmp(&b.start));
+    let mut spans: Vec<(f64, f64)> = Vec::new();
+    let mut t = 0.0f64;
+    for n in mel.iter() {
+        if n.start - t >= gap {
+            spans.push((t, n.start));
+        }
+        t = t.max(n.end);
+    }
+    if secs - t >= gap {
+        spans.push((t, secs));
+    }
+    let (mut added, mut filled) = (0, 0);
+    let mut extra = Vec::new();
+    for (a, b) in spans {
+        let inside: Vec<ANote> = lead
+            .iter()
+            .filter(|n| n.start >= a + 0.05 && n.start < b - 0.05)
+            // 선율 악기 맨 윗소리는 배음·장식음이 섞여 아주 높게 나올 때가 있어 o6c(84) 위는 옥타브 내림
+            .map(|n| ANote { end: n.end.min(b - 0.05), pitch: if n.pitch > 84 { n.pitch - 12 * ((n.pitch - 73) / 12) } else { n.pitch }, ..*n })
+            .filter(|n| n.end - n.start >= 0.05)
+            .collect();
+        let sound: f64 = inside.iter().map(|n| n.end - n.start).sum();
+        if inside.len() >= 3 && sound >= (b - a) * 0.3 {
+            added += inside.len();
+            filled += 1;
+            extra.extend(inside);
+        }
+    }
+    mel.extend(extra);
+    mel.sort_by(|a, b| a.start.total_cmp(&b.start));
+    (added, filled)
+}
+
 fn song_parts(lr: [Vec<f32>; 2], sr: u32, keep_instruments: bool, prog: Option<&Arc<Progress>>, log: Log) -> Result<(Vec<Part>, Vec<(f64, f64)>, ChromaFrames, Envs), String> {
     let say = |m: &str| {
         if let Some(l) = log {
@@ -1538,6 +1581,31 @@ fn song_parts(lr: [Vec<f32>; 2], sr: u32, keep_instruments: bool, prog: Option<&
         }
         parts.push(Part { name: name.to_string(), program: *program, notes, pedals: vec![], drum: false });
     }
+    // 멜로디 라인 유지인데 보컬이 거의 없는 곡(OST·기악곡): 보컬 갈래에서 찾은 음은 잔음뿐이라 멜로디가 비어 버린다
+    // (12-03 제보 '광화수월': 마디 30%가 빈 멜로디) → 나머지 악기에서 가장 두드러진 선율 줄을 멜로디로
+    let mut vocal_missing = false;
+    if !keep_instruments {
+        let secs = stems[3].len() as f64 / crate::audio_sep::SR as f64;
+        let vi = parts.iter().position(|p| p.name == "Vocal");
+        let oi = parts.iter().position(|p| p.name == "Other");
+        let cover = vi.map(|i| parts[i].notes.iter().map(|n| n.end - n.start).sum::<f64>()).unwrap_or(0.0) / secs.max(1.0);
+        say(&format!("보컬: 크기 {:.0}%, 음이 울리는 시간 {:.0}%", share(3) * 100.0, cover * 100.0));
+        if let (Some(vi), Some(oi)) = (vi, oi) {
+            let lead = lead_line(&parts[oi].notes, 55, 0.095);
+            let lead_cover = lead.iter().map(|n| n.end - n.start).sum::<f64>() / secs.max(1.0);
+            if (share(3) < VOCAL_MIN_SHARE || cover < VOCAL_MIN_COVER) && lead_cover > cover * 1.5 && lead.len() >= 16 {
+                say(&format!("보컬이 거의 없는 곡이라 멜로디를 원곡 선율 악기에서 찾음 (음 {}개)", lead.len()));
+                parts[vi].notes = lead;
+                vocal_missing = true;
+            } else {
+                // 보컬(또는 보컬 갈래에 섞인 독주 악기)이 오래 쉬는 곳(전주·간주, 악기가 멜로디를 맡는 곳)은 선율 악기 줄로 채운다
+                let (n, gaps) = fill_melody_gaps(&mut parts[vi].notes, &lead, secs, MELODY_GAP);
+                if n > 0 {
+                    say(&format!("멜로디가 {:.0}초 넘게 빈 곳 {}군데를 원곡 선율 악기에서 찾은 줄로 채움 (음 {}개)", MELODY_GAP, gaps, n));
+                }
+            }
+        }
+    }
     let hits = drum_hits(&resample(&stems[0], crate::audio_sep::SR, 22050), 22050);
     if keep_instruments && hits.len() >= 16 && share(0) >= 0.03 {
         let notes: Vec<ANote> = hits
@@ -1552,9 +1620,11 @@ fn song_parts(lr: [Vec<f32>; 2], sr: u32, keep_instruments: bool, prog: Option<&
     let len = stems[1].len();
     let acc: Vec<f32> = (0..len).map(|i| stems.iter().enumerate().filter(|(k, _)| *k != 0 && *k != 3).map(|(_, s)| s[i]).sum()).collect();
     let chroma = audio_chroma(&resample(&acc, crate::audio_sep::SR, 22050), 22050);
-    let mut envs: Envs = vec![("drums", Env::of(&stems[0], crate::audio_sep::SR)), ("bass", Env::of(&stems[1], crate::audio_sep::SR)), ("vocal", Env::of(&stems[3], crate::audio_sep::SR))];
+    let mut envs: Envs = vec![("drums", Env::of(&stems[0], crate::audio_sep::SR)), ("bass", Env::of(&stems[1], crate::audio_sep::SR))];
     // 반주: 보컬·드럼·베이스를 뺀 나머지 전부, 6갈래면 기타·피아노 따로도
     let rest: Vec<f32> = (0..len).map(|i| stems.iter().enumerate().filter(|(k, _)| *k >= 2 && *k != 3).map(|(_, s)| s[i]).sum()).collect();
+    // 멜로디를 선율 악기에서 찾았으면 멜로디 크기 흐름도 그 소리로
+    envs.push(("vocal", Env::of(if vocal_missing { &rest } else { &stems[3] }, crate::audio_sep::SR)));
     envs.push(("accomp", Env::of(&rest, crate::audio_sep::SR)));
     if stems.len() >= 6 {
         envs.push(("guitar", Env::of(&stems[4], crate::audio_sep::SR)));
@@ -2334,6 +2404,21 @@ pub fn fit_tempo(on: &[(f64, f64)]) -> Option<(f64, f64, f64)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn melody_gaps_filled_from_lead() {
+        let n = |s: f64, e: f64, p: u8| ANote { start: s, end: e, pitch: p, vel: 80 };
+        // 멜로디: 0~2초, 8~10초 (2~8초 6초 빔). 선율 줄은 0.5초마다
+        let mut mel = vec![n(0.0, 2.0, 72), n(8.0, 10.0, 72)];
+        let lead: Vec<ANote> = (0..20).map(|i| n(i as f64 * 0.5, i as f64 * 0.5 + 0.4, 67)).collect();
+        let (added, gaps) = fill_melody_gaps(&mut mel, &lead, 10.0, 3.0);
+        assert_eq!(gaps, 1);
+        assert!(added >= 10);
+        assert!(mel.iter().filter(|x| x.pitch == 67).all(|x| x.start > 2.0 && x.end < 8.0));
+        // 짧은 쉼(3초 미만)은 그대로
+        let mut m2 = vec![n(0.0, 2.0, 72), n(4.0, 10.0, 72)];
+        assert_eq!(fill_melody_gaps(&mut m2, &lead, 10.0, 3.0), (0, 0));
+    }
 
     #[test]
     fn resample_keeps_sine() {
