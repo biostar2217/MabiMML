@@ -252,6 +252,36 @@ pub fn b64_decode(s: &str) -> Result<Vec<u8>, String> {
     Ok(out)
 }
 
+/// 서버 결과의 박자표 가운데 가장 길게(16분 칸 수) 쓰인 것과, 그 박자표가 처음 나온 칸
+fn meter_by_span(ev: &[&Value]) -> Option<((usize, usize), f64)> {
+    let mut marks: Vec<(f64, (usize, usize))> = Vec::new();
+    let mut end = f64::NEG_INFINITY;
+    for e in ev {
+        let Some(sb) = e.get("global_subbeat").and_then(|v| v.as_f64()) else { continue };
+        end = end.max(sb);
+        let Some(m) = e.get("values").and_then(|v| v.get("rhythm")).and_then(|r| r.get("meter")).and_then(|m| m.as_array()) else { continue };
+        if let (Some(n), Some(d)) = (m.first().and_then(|v| v.as_u64()), m.get(1).and_then(|v| v.as_u64())) {
+            marks.push((sb, (n as usize, d as usize)));
+        }
+    }
+    marks.sort_by(|a, b| a.0.total_cmp(&b.0));
+    // (박자표, 쓰인 칸 수, 처음 나온 칸) — 같은 길이면 먼저 나온 것
+    let mut tally: Vec<((usize, usize), f64, f64)> = Vec::new();
+    for (i, &(sb, m)) in marks.iter().enumerate() {
+        let next = marks.get(i + 1).map(|x| x.0).unwrap_or(end);
+        let span = (next - sb).max(0.0);
+        match tally.iter_mut().find(|t| t.0 == m) {
+            Some(t) => t.1 += span,
+            None => tally.push((m, span, sb)),
+        }
+    }
+    tally.iter().fold(None::<&((usize, usize), f64, f64)>, |best, t| match best {
+        Some(b) if b.1 >= t.1 => Some(b),
+        _ => Some(t),
+    })
+    .map(|t| (t.0, t.2))
+}
+
 /// 서버 결과의 박 격자: 초 → 16분음표 칸(subbeat, 분기당 4개). 결과 MIDI 는 빠르기를 고정하고
 /// 첫 마디 첫 박이 마디선에 오도록 앞에 여유(lead)를 둔다.
 pub struct Grid {
@@ -286,14 +316,15 @@ impl Grid {
         }
         // 박자표와 첫 마디 첫 박: rhythm 값의 meter, eighth_position(마디 안 8분 자리, 0 = 마디 첫 박)
         let rhythm = |e: &&Value| e.get("values").and_then(|v| v.get("rhythm")).cloned();
-        let meter = ev.iter().filter_map(rhythm).find_map(|r| {
-            let m = r.get("meter")?.as_array()?;
-            Some((m.first()?.as_u64()? as usize, m.get(1)?.as_u64()? as usize))
-        });
-        let beats_per_bar = match meter {
+        // 서버는 곡 머리(앞 무음·못갖춘마디)에 짧은 박자표(3/8·5/8·7/8 등)를 먼저 적고 곧 본 박자표로 바꾸는 일이 많다.
+        // 첫 박자표만 보면 3/4 곡이 4/4 가 된다 (12-03 제보 I8d4VQEeCV4: 앞 3초 무음에 5/8, 나머지 전부 3/4)
+        // → 박자표마다 이어진 칸 수를 더해 가장 길게 쓰인 것으로 정하고, 마디 첫 박도 그 박자표가 시작된 뒤에서 찾는다
+        let meter = meter_by_span(&ev);
+        let beats_per_bar = match meter.map(|m| m.0) {
             Some((n, 4)) if (2..=7).contains(&n) => n,
             _ => 4,
         };
+        let meter_from = meter.map(|m| m.1).unwrap_or(f64::NEG_INFINITY);
         let bar = beats_per_bar as f64 * SB_PER_Q;
         // 8분 자리가 0 으로 돌아온 칸 = 마디 첫 박. 그 칸이 마디선(bar 의 배수)에 오게 lead 를 고른다
         let mut downbeat = None;
@@ -301,7 +332,7 @@ impl Grid {
         for e in &ev {
             let (Some(r), Some(sb)) = (rhythm(e), e.get("global_subbeat").and_then(|v| v.as_f64())) else { continue };
             let Some(pos) = r.get("eighth_position").and_then(|v| v.as_u64()) else { continue };
-            if pos == 0 && prev_pos.is_some_and(|p| p > 0) {
+            if pos == 0 && prev_pos.is_some_and(|p| p > 0) && sb >= meter_from - 1e-9 {
                 downbeat = Some(sb);
                 break;
             }
@@ -1159,6 +1190,13 @@ fn band_tracks(
         }
     }
     if let Some(envs) = &band_envs {
+        // 원곡 베이스를 쓴 경우만: 베이스가 쉬는 구간(도입부 등)에 새어 든 소리로 생긴 음을 뺀다
+        if have_bass {
+            let n = crate::audio::drop_silent_bass(&mut out, envs, &|t| grid.to_time(t));
+            if n > 0 {
+                say(&format!("베이스: 원곡 베이스가 쉬는 구간의 음 {}개 뺌", n));
+            }
+        }
         crate::audio::apply_levels(&mut out, envs, &|t| grid.to_time(t));
     }
     lift_melody(&mut out);
@@ -1541,6 +1579,13 @@ pub fn transcribe_ost(path: &str, prog: Option<&Arc<Progress>>, log: Log) -> Res
         let mut envs = l.band.envs.clone();
         envs.retain(|(k, _)| *k != "vocal");
         envs.push(("vocal", l.poly_env.clone()));
+        // 원곡 베이스를 쓴 경우만: 베이스가 쉬는 구간(도입부 등)에 새어 든 소리로 생긴 음을 뺀다
+        if have_bass {
+            let n = crate::audio::drop_silent_bass(&mut out, &envs, &|t| grid.to_time(t));
+            if n > 0 {
+                say(&format!("베이스: 원곡 베이스가 쉬는 구간의 음 {}개 뺌", n));
+            }
+        }
         crate::audio::apply_levels(&mut out, &envs, &|t| grid.to_time(t));
     }
     lift_melody(&mut out);
@@ -1862,6 +1907,50 @@ mod tests {
         assert!((parts[0].notes[0].start - 2.0).abs() < 1e-6, "{}", parts[0].notes[0].start);
         assert_eq!(parts[1].notes.len(), 1);
     }
+    #[test]
+    fn meter_from_longest_span() {
+        // 12-03 제보 I8d4VQEeCV4 모양: 앞 무음에 5/8 (칸 0~10), 나머지 3/4 (마디 12칸). 첫 박자표가 아니라 3/4 로
+        let rh = |sb: f64, pos: u64, meter: Option<[u64; 2]>| {
+            let mut r = json!({"eighth_position": pos});
+            if let Some(m) = meter {
+                r["meter"] = json!(m);
+            }
+            json!({"time": sb * 0.135, "global_subbeat": sb, "values": {"rhythm": r}})
+        };
+        let mut ev = vec![rh(0.0, 0, Some([5, 8])), rh(2.0, 1, None), rh(4.0, 2, None), rh(6.0, 3, None), rh(8.0, 4, None), rh(10.0, 0, Some([3, 4]))];
+        for k in 0..40 {
+            let s = 10.0 + 2.0 * (k + 1) as f64;
+            ev.push(rh(s, ((k + 1) % 6) as u64, None));
+        }
+        let g = Grid::from_result(&json!({"bpm": 111, "events": ev})).unwrap();
+        assert_eq!(g.beats_per_bar, 3);
+        // 칸 22(3/4 의 둘째 마디 첫 박)가 마디선에
+        assert_eq!((22.0 + g.lead).rem_euclid(12.0), 0.0, "lead {}", g.lead);
+        // 4/4 곡 머리에 3/8 이 잠깐 붙은 경우(던바튼·커비)는 그대로 4/4
+        let mut ev2 = vec![rh(0.0, 0, Some([3, 8])), rh(2.0, 1, None), rh(4.0, 2, None), rh(6.0, 0, Some([4, 4]))];
+        for k in 0..40 {
+            ev2.push(rh(6.0 + 2.0 * (k + 1) as f64, ((k + 1) % 8) as u64, None));
+        }
+        assert_eq!(Grid::from_result(&json!({"bpm": 120, "events": ev2})).unwrap().beats_per_bar, 4);
+    }
+
+    #[test]
+    fn silent_bass_dropped() {
+        // 베이스 갈래: 앞 10초 거의 무음(-60dB), 뒤 10초 큼. 앞쪽 음만 빠지고 멜로디는 그대로
+        let sr = 1000u32;
+        let x: Vec<f32> = (0..20 * sr).map(|i| if i < 10 * sr { 0.0001 } else { 0.1 } * if i % 2 == 0 { 1.0 } else { -1.0 }).collect();
+        let env = crate::audio::Env::of(&x, sr);
+        let n = |s: f64| ANote { start: s, end: s + 0.5, pitch: 40, vel: 90 };
+        let mut parts = vec![
+            Part { name: "Melody (flute)".into(), notes: vec![n(1.0), n(15.0)], ..Default::default() },
+            Part { name: "Bass".into(), notes: vec![n(1.0), n(3.0), n(15.0), n(18.0)], ..Default::default() },
+        ];
+        let dropped = crate::audio::drop_silent_bass(&mut parts, &[("bass", env)], &|t| t);
+        assert_eq!(dropped, 2);
+        assert_eq!(parts[0].notes.len(), 2);
+        assert_eq!(parts[1].notes.iter().map(|n| n.start).collect::<Vec<_>>(), vec![15.0, 18.0]);
+    }
+
     fn grid120() -> Grid {
         // 120 BPM, 16분 칸 = 0.125초, 첫 마디 첫 박 0초
         Grid { pts: vec![(0.0, 0.0), (100.0, 800.0)], bpm: 120.0, lead: 16.0, beats_per_bar: 4 }
