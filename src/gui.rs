@@ -244,7 +244,8 @@ impl Default for Other {
             vol_step: 1,
             quality: QUALITY_PRESETS[0].0.into(),
             re_ocr: false,
-            play_all: false,
+            // 여러 장이면 처음부터 끝까지 이어 듣기 (남븝님 12-03: 1장만 듣고 곡이 잘린 줄 앎)
+            play_all: true,
         }
     }
 }
