@@ -165,7 +165,7 @@ pub const MODEL_CREDITS: &str = "음원 채보 기능은 아래 모델·도구�
 • 박·마디: Beat This! 소형 (CPJKU, ISMIR 2024), MIT. ONNX: beat-this-rs (MIT).\n\
 • 실행기: Microsoft ONNX Runtime 1.24 (MIT), Visual C++ 재배포 런타임.\n\
 • 유튜브 받기: yt-dlp (Unlicense), 처음 쓸 때 공식 GitHub에서 받음.\n\
-• 고품질(서버): SheetSage2 (m-a-p, CC BY-NC 4.0) + MERT-v2 (CC BY-NC 4.0), 채보 서버에서 실행. 보낸 음원과 결과는 전달 뒤 서버에서 지움.\n\n\
+• 고품질(서버) 중간 품질·고품질: MuScriptor medium·large (Kyutai × Mirelo, 2026). 코드 MIT, 가중치 CC BY-NC 4.0. 채보 서버에서 실행. 보낸 음원과 결과는 전달 뒤 서버에서 지움.\n\n\
 이 앱은 무료·비상업 프로그램입니다. 각 모델의 저작권은 원 저작자에게 있습니다.";
 
 /// (파일 이름, 바이트 수)

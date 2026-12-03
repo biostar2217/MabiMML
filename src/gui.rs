@@ -4621,26 +4621,26 @@ impl App {
         }
         self.yt_open = open;
     }
-    /// 고품질 속도 줄: 저속(대기열) / 고속(런포드). 남은 횟수는 서버에서 받은 값
+    /// 서버 채보 품질 줄: 중간 품질(57 PC, 대기열) / 고품질(런포드). 남은 횟수는 서버에서 받은 값
     fn speed_ui(&mut self, ui: &mut Ui) {
         let p = self.pal;
-        // 고품질 속도: 저속(대기열) / 고속(런포드). 남은 횟수는 서버에서 받은 값
+        // 서버 채보 품질: 중간 품질(slow, 57 PC) / 고품질(fast, 런포드). 남은 횟수는 서버에서 받은 값
         let known = self.quota.is_some();
         let q = self.quota.clone().unwrap_or_default();
         let mut spd = crate::audio_server::speed();
         let before = spd.clone();
         let count = |x: Option<(i64, i64)>| x.map(|(r, l)| format!(" · 오늘 {}/{} 남음", r, l)).unwrap_or_default();
         ui.horizontal(|ui| {
-            ui.label("   고품질 속도");
-            ui.radio_value(&mut spd, "slow".to_string(), format!("저속 (차례 기다림){}", count(q.slow)));
+            ui.label("   서버 채보 품질");
+            ui.radio_value(&mut spd, "slow".to_string(), format!("중간 품질 (차례 기다림){}", count(q.slow)));
             ui.add_enabled_ui(q.fast_available, |ui| {
                 // 아직 못 받았으면 '확인 중', 서버가 닫혀 있다고 답했을 때만 '준비 중'
                 let label = if q.fast_available {
-                    format!("고속{}", count(q.fast))
+                    format!("고품질{}", count(q.fast))
                 } else if known {
-                    "고속 (준비 중)".to_string()
+                    "고품질 (준비 중)".to_string()
                 } else {
-                    "고속 (확인 중…)".to_string()
+                    "고품질 (확인 중…)".to_string()
                 };
                 ui.radio_value(&mut spd, "fast".to_string(), label);
             });

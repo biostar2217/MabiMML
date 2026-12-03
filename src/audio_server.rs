@@ -1,4 +1,4 @@
-//! 고품질 채보(서버): 링크나 음원을 채보 서버(57 PC, SheetSage2)에 보내 대기열에서 순서를 기다렸다가
+//! 고품질 채보(서버): 링크나 음원을 채보 서버(중간 품질 = 57 PC MuScriptor medium, 고품질 = 런포드 MuScriptor large)에 보내 대기열에서 순서를 기다렸다가
 //! 리드시트 결과(멜로디·코드, 박 격자)를 받아 MIDI 로 만든다.
 //!
 //! 서버 형식 (JSON): GET /api/v1/health, POST /api/v1/jobs, GET /api/v1/jobs/{id},
@@ -451,7 +451,7 @@ fn submit_and_wait(path_or_url: &str, prog: Option<&Arc<Progress>>, log: Log, ba
     let cid = client_id();
     let spd = speed();
     if spd == "fast" {
-        say("고속으로 보냅니다");
+        say("고품질로 보냅니다");
     }
     // 이미 대기 중인 곡이 있으면(429) 그 작업을 이어서 기다림
     let send = |r: Result<ureq::Response, ureq::Error>| -> Result<Value, String> {
@@ -522,7 +522,7 @@ fn submit_and_wait(path_or_url: &str, prog: Option<&Arc<Progress>>, log: Log, ba
             _ => {
                 let frac = (started.elapsed().as_secs_f64() / (started.elapsed().as_secs_f64() + eta).max(1.0)).min(0.99);
                 // 저속·고속 모두 서버가 주는 대기 순번을 보여 준다
-                let kind = if st.get("speed").and_then(|v| v.as_str()).unwrap_or(spd.as_str()) == "fast" { "고품질(고속)" } else { "고품질(저속)" };
+                let kind = if st.get("speed").and_then(|v| v.as_str()).unwrap_or(spd.as_str()) == "fast" { "고품질" } else { "중간 품질" };
                 let msg = if pos > 0 {
                     format!("{} 대기 {}번째 · 약 {}분 남음", kind, pos, (eta / 60.0).ceil().max(1.0) as i64)
                 } else {
