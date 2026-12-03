@@ -400,6 +400,22 @@ struct Shots {
     pending: Option<String>,
 }
 
+/// 6분 넘는 음원의 채보 구간 (음원·유튜브 채보 창)
+#[derive(Default)]
+struct SectionPick {
+    /// 길이를 잰 파일 (바뀌면 다시 잼)
+    file: String,
+    rx: Option<Receiver<Result<(f64, Option<(f64, f64, String)>), String>>>,
+    /// 곡 길이(초)
+    len: Option<f64>,
+    /// 추천 구간 (시작, 끝, 까닭)
+    suggest: Option<(f64, f64, String)>,
+    start: String,
+    end: String,
+    /// 채보 시작 때 load 에 넘길 구간 (한 번 쓰고 비움)
+    go: Option<(f64, f64)>,
+}
+
 pub struct App {
     pal: Palette,
     saved: Saved,
@@ -452,6 +468,7 @@ pub struct App {
     /// 남은 횟수를 마지막으로 못 받은 까닭 (화면에 보여 줘서 '준비 중'과 구분)
     quota_err: Option<String>,
     audio_file: String,
+    audio_section: SectionPick,
     // 직접 입력 창
     direct_open: bool,
     direct_saved: Vec<Vec<String>>,
@@ -580,7 +597,7 @@ impl App {
             default_saved: Saved::default(),
             saved,
             other: Other::default(),
-            audio_mode: crate::audio::AudioMode::from_key(config::load().get("audio_mode").and_then(|v| v.as_str()).unwrap_or("piano")),
+            audio_mode: crate::audio::AudioMode::from_key(config::load().get("audio_mode").and_then(|v| v.as_str()).unwrap_or("auto")),
             audio_ai: config::load().get("audio_ai").and_then(|v| v.as_bool()).unwrap_or(false),
             update_on_start: updater::auto_check_enabled(&config::load()),
             song: None,
@@ -615,6 +632,7 @@ impl App {
             quota_at: None,
             quota_err: None,
             audio_file: String::new(),
+            audio_section: SectionPick::default(),
             direct_open: false,
             direct_saved: vec![vec![String::new()], vec![String::new()], vec![String::new()]],
             direct_status: String::new(),
@@ -871,6 +889,7 @@ impl App {
         let is_audio = crate::audio::is_audio_ext(&crate::omr::ext_of(path)) || crate::audio_yt::is_link(path);
         let audio_mode = self.audio_mode;
         let audio_ai = self.audio_ai;
+        let audio_section = self.audio_section.go.take();
         let prog = if is_audio {
             Progress::new(&["음원 채보 중", "MML 만드는 중"], Some(&[90.0, 10.0]))
         } else if omr_new {
@@ -889,7 +908,7 @@ impl App {
             let log = move |m: &str| {
                 let _ = ltx.lock().unwrap().send(m.to_string());
             };
-            let opts = LoadOpts { re_ocr, audio_mode, audio_ai, progress: Some(p2.clone()), log: Some(&log), ..Default::default() };
+            let opts = LoadOpts { re_ocr, audio_mode, audio_ai, audio_section, progress: Some(p2.clone()), log: Some(&log), ..Default::default() };
             // 채보 중 패닉이 나도 창이 '읽는 중'에 멈추지 않게
             let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| load_song(&path2, &opts)))
                 .unwrap_or_else(|_| Err(ConvError::Msg("읽는 중 내부 오류가 났습니다. 이 파일을 피드백으로 보내 주시면 고칠게요".into())));
@@ -935,6 +954,18 @@ impl App {
             }
             LoadMsg::Failed(e) => {
                 let path = self.loading.take().unwrap().path;
+                // 링크로 받은 곡이 6분을 넘어 서버가 거절: 받은 파일로 채보 창을 다시 열어 구간을 고르게
+                if self.audio_mode.uses_server() && crate::audio_auto::is_too_long(&e) {
+                    if let Some(f) = crate::audio_yt::last_download(&path) {
+                        self.audio_file = f.to_string_lossy().into_owned();
+                        self.yt_url.clear();
+                        self.yt_err = "받은 곡이 6분을 넘어요. 채보할 구간을 고른 뒤 다시 시작해 주세요".into();
+                        self.yt_open = true;
+                        self.file_label = format!("{} (구간 고르기)", base_name(&path));
+                        self.status.clear();
+                        return;
+                    }
+                }
                 self.file_label = format!("{} (읽기 실패)", base_name(&path));
                 self.status.clear();
                 self.error("파일 읽기 실패", &e);
@@ -4340,7 +4371,7 @@ impl App {
                 // 인원을 정해 두었으면 악기를 합쳐 베이스가 다른 악기에 묻히므로 음원 합주는 '자동'(악기마다 한 명)
                 self.saved.players = PLAYER_CHOICES[0].into();
             }
-            crate::audio::AudioMode::Song | crate::audio::AudioMode::Server => self.saved.ensemble = false,
+            crate::audio::AudioMode::Song | crate::audio::AudioMode::Server | crate::audio::AudioMode::Auto => self.saved.ensemble = false,
             _ => {}
         }
     }
@@ -4400,8 +4431,9 @@ impl App {
             ui.label(RichText::new("2. 채보 방식").font(theme::bold(13.0)).color(p.wine));
             use crate::audio::AudioMode as M;
             // 곡 종류부터 고르게 (이름 · 어디서 · 설명)
-            let rows: [(M, &str, &str); 8] = [
-                (M::Server, "노래 곡 · 고품질 (서버, 추천)", "멜로디·코드 악보를 깔끔하게 만들어요 · 6분까지 · 박은 내 PC에서 보정(처음 한 번 약 35MB 받음, 못 받으면 서버 박)"),
+            let rows: [(M, &str, &str); 9] = [
+                (M::Auto, "자동 (추천)", "곡을 들어 보고 노래 곡이면 멜로디·코드 악보, 보컬 없는 곡이면 OST 방식으로 알아서 · 서버를 못 쓰면 내 PC 노래 방식 · 고품질 횟수에 세요"),
+                (M::Server, "노래 곡 · 고품질 (서버)", "멜로디·코드 악보를 깔끔하게 만들어요 · 6분까지 · 박은 내 PC에서 보정(처음 한 번 약 35MB 받음, 못 받으면 서버 박)"),
                 (M::ServerBand, "밴드 곡 · 고품질 합주 (서버 + 내 PC)", "멜로디·코드는 서버, 베이스·드럼은 내 PC에서 나눠 악기별 합주로 · 고품질 횟수에 같이 세요"),
                 (M::ServerOst, "OST · 고품질 합주 (서버 + 내 PC)", "보컬 없는 곡: 주선율을 악기 소리에서도 찾아 멜로디·반주·베이스 합주로 · 고품질 횟수에 같이 세요"),
                 (M::ServerRhythm, "리듬게임곡 · 고품질 합주 (서버 + 내 PC)", "빠른 곡: 박·마디에 단단히 맞추고 신스 리드도 멜로디로 · 고품질 횟수에 같이 세요"),
@@ -4487,6 +4519,10 @@ impl App {
                     ui.add_space(2.0);
                 }
             }
+            // 6분 넘는 곡: 서버 방식이면 채보할 구간을 고른다 (되풀이 곡은 한 바퀴 추천)
+            if mode.uses_server() {
+                self.section_ui(ui);
+            }
             if mode == M::Song {
                 ui.checkbox(&mut ai, "AI 다듬기 (Claude가 편곡을 한 번 더 다듬음, 시간이 더 걸림)")
                     .on_hover_text("켜면 채보한 멜로디·화음·베이스의 음(높이·시작·길이)과 코드를 AI 중계 서버로 보내 Claude가 다듬어요. 음원 소리는 보내지 않아요");
@@ -4532,9 +4568,16 @@ impl App {
                 open = false;
                 self.load(&url);
             } else if !self.audio_file.is_empty() {
-                open = false;
-                let f = self.audio_file.clone();
-                self.load(&f);
+                match self.section_for_go(mode) {
+                    Ok(sec) => {
+                        open = false;
+                        self.audio_section.go = sec;
+                        self.yt_err.clear();
+                        let f = self.audio_file.clone();
+                        self.load(&f);
+                    }
+                    Err(e) => self.yt_err = e,
+                }
             } else if url.is_empty() {
                 self.yt_err = "유튜브 링크를 붙여 넣거나 음원 파일을 골라 주세요".into();
             } else {
@@ -4543,6 +4586,89 @@ impl App {
         }
         self.yt_open = open;
     }
+    /// 채보 창의 구간 칸: 파일이 바뀌면 뒤에서 길이를 재고(6분 넘으면 되풀이를 찾아 추천), 6분 넘을 때만 칸을 보인다
+    fn section_ui(&mut self, ui: &mut Ui) {
+        let p = self.pal;
+        let sp = &mut self.audio_section;
+        if self.audio_file.is_empty() || !self.yt_url.trim().is_empty() {
+            return;
+        }
+        if sp.file != self.audio_file {
+            *sp = SectionPick { file: self.audio_file.clone(), ..Default::default() };
+            let (tx, rx) = channel();
+            let f = self.audio_file.clone();
+            std::thread::spawn(move || {
+                let _ = tx.send(crate::audio_auto::inspect(&f));
+            });
+            sp.rx = Some(rx);
+        }
+        if let Some(rx) = &sp.rx {
+            match rx.try_recv() {
+                Ok(r) => {
+                    sp.rx = None;
+                    if let Ok((len, sug)) = r {
+                        sp.len = Some(len);
+                        if let Some((a, b, _)) = &sug {
+                            sp.start = crate::audio_auto::mmss(*a);
+                            sp.end = crate::audio_auto::mmss(*b);
+                        }
+                        sp.suggest = sug;
+                    }
+                }
+                Err(_) => {
+                    ui.ctx().request_repaint_after(Duration::from_millis(200));
+                    ui.label(RichText::new("   곡 길이 확인 중…").size(12.0).color(p.muted));
+                    return;
+                }
+            }
+        }
+        let Some(len) = sp.len.filter(|l| *l > crate::audio_server::MAX_SECS + 0.05) else { return };
+        ui.add_space(2.0);
+        ui.label(RichText::new(format!("곡이 {}로 6분을 넘어요. 채보할 구간 (6분까지)", crate::audio_auto::mmss(len))).font(theme::bold(13.0)).color(p.wine));
+        ui.horizontal(|ui| {
+            ui.label("   시작");
+            ui.add(egui::TextEdit::singleline(&mut sp.start).desired_width(56.0).hint_text("0:00"));
+            ui.label("~ 끝");
+            ui.add(egui::TextEdit::singleline(&mut sp.end).desired_width(56.0).hint_text("6:00"));
+            if let Some((a, b, _)) = &sp.suggest {
+                if ui.button("추천 구간").clicked() {
+                    sp.start = crate::audio_auto::mmss(*a);
+                    sp.end = crate::audio_auto::mmss(*b);
+                }
+            }
+            let (a, b) = (crate::audio_auto::parse_mmss(&sp.start), crate::audio_auto::parse_mmss(&sp.end));
+            if let (Some(a), Some(b)) = (a, b) {
+                ui.label(RichText::new(format!("{} 동안", crate::audio_auto::mmss((b.min(len) - a).max(0.0)))).size(12.0).color(p.muted));
+            }
+        });
+        if let Some((_, _, why)) = &sp.suggest {
+            ui.label(RichText::new(format!("   {}", why)).size(12.0).color(p.muted));
+        }
+    }
+
+    /// 채보 시작 때 넘길 구간: 6분 넘는 파일을 서버 방식으로 채보할 때만, 칸이 틀리면 까닭
+    fn section_for_go(&self, mode: crate::audio::AudioMode) -> Result<Option<(f64, f64)>, String> {
+        let sp = &self.audio_section;
+        if !mode.uses_server() || sp.file != self.audio_file {
+            return Ok(None);
+        }
+        let Some(len) = sp.len.filter(|l| *l > crate::audio_server::MAX_SECS + 0.05) else {
+            // 아직 길이를 재는 중이면 그대로 보냄 (길면 서버 방식이 거절하고 창이 다시 열림)
+            return Ok(None);
+        };
+        let (Some(a), Some(b)) = (crate::audio_auto::parse_mmss(&sp.start), crate::audio_auto::parse_mmss(&sp.end)) else {
+            return Err("구간을 1:30 처럼 분:초로 적어 주세요".into());
+        };
+        let b = b.min(len);
+        if b - a < 5.0 {
+            return Err("구간의 끝이 시작보다 5초 넘게 뒤여야 해요".into());
+        }
+        if b - a > crate::audio_server::MAX_SECS + 0.05 {
+            return Err(format!("구간이 {}예요. 6분 안으로 줄여 주세요", crate::audio_auto::mmss(b - a)));
+        }
+        Ok(Some((a, b)))
+    }
+
     fn direct_window(&mut self, ctx: &egui::Context) {
         if !self.direct_open {
             return;

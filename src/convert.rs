@@ -165,11 +165,13 @@ pub struct LoadOpts<'a> {
     pub audio_mode: crate::audio::AudioMode,
     /// 음원 채보 뒤 AI로 편곡 다듬기 (선택, 기본 끔)
     pub audio_ai: bool,
+    /// 음원의 이 구간(시작초, 끝초)만 채보 (6분 넘는 곡). 링크는 받은 뒤에 자름
+    pub audio_section: Option<(f64, f64)>,
 }
 
 impl Default for LoadOpts<'_> {
     fn default() -> Self {
-        LoadOpts { audiveris: None, log: None, keep_omr: true, pedal: true, expression: true, re_ocr: false, progress: None, audio_mode: Default::default(), audio_ai: false }
+        LoadOpts { audiveris: None, log: None, keep_omr: true, pedal: true, expression: true, re_ocr: false, progress: None, audio_mode: Default::default(), audio_ai: false, audio_section: None }
     }
 }
 
@@ -194,7 +196,53 @@ fn read_xml_files(files: &[String]) -> Res<Song> {
     Ok(merge_songs(songs))
 }
 
+/// 음원 채보 방식·구간만 바꾼 읽기 설정 (구간 자르기·자동 방식의 내 PC 대체용)
+fn audio_opts<'a>(o: &LoadOpts<'a>, mode: crate::audio::AudioMode, ai: bool, section: Option<(f64, f64)>) -> LoadOpts<'a> {
+    LoadOpts {
+        audiveris: o.audiveris.clone(),
+        log: o.log,
+        keep_omr: o.keep_omr,
+        pedal: o.pedal,
+        expression: o.expression,
+        re_ocr: o.re_ocr,
+        progress: o.progress.clone(),
+        audio_mode: mode,
+        audio_ai: ai,
+        audio_section: section,
+    }
+}
+
 pub fn load_song(path: &str, o: &LoadOpts) -> Res<Song> {
+    // 고른 구간만: 잘라 낸 임시 WAV 를 같은 방식으로 채보 (링크는 아래에서 받은 뒤 여기로 돌아옴)
+    if let Some((s, e)) = o.audio_section {
+        if crate::audio::is_audio_ext(&omr::ext_of(path)) {
+            if let Some(l) = o.log {
+                l(&format!("{} ~ {} 구간만 채보합니다", crate::audio_auto::mmss(s), crate::audio_auto::mmss(e)));
+            }
+            let f = crate::audio_auto::trim_to_wav(path, s, e).map_err(ConvError::Msg)?;
+            return load_song(&f.to_string_lossy(), &audio_opts(o, o.audio_mode, o.audio_ai, None));
+        }
+    }
+    // 자동 (추천): 서버 결과로 노래 곡 / 연주곡을 골라 채보, 서버를 못 쓰면 내 PC 노래 방식
+    if o.audio_mode == crate::audio::AudioMode::Auto && crate::audio::is_audio_ext(&omr::ext_of(path)) {
+        let cancelled = || o.progress.as_ref().is_some_and(|p| p.is_cancelled());
+        let smf = match crate::audio_auto::transcribe_auto(path, o.progress.as_ref(), o.log) {
+            Ok(v) => v,
+            Err(_) if cancelled() => return Err(ConvError::Cancelled),
+            Err(crate::audio_auto::AutoErr::Fail(e)) => return Err(ConvError::Msg(e)),
+            Err(crate::audio_auto::AutoErr::Fallback(e)) => {
+                if let Some(l) = o.log {
+                    l(&format!("자동: 고품질 서버를 쓸 수 없어 내 PC 노래 방식으로 채보합니다 ({})", e));
+                }
+                return load_song(path, &audio_opts(o, crate::audio::AudioMode::Song, false, None));
+            }
+        };
+        let mut song = crate::midi_io::read_midi_bytes(&smf, o.pedal, o.expression)?;
+        if song.title.is_empty() {
+            song.title = Path::new(path).file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+        }
+        return Ok(song);
+    }
     // 고품질(서버): 음원을 채보 서버로. 링크는 아래에서 먼저 내 PC에 받아 길이(6분)를 확인한 뒤 그 파일을 보낸다
     if o.audio_mode == crate::audio::AudioMode::Server && crate::audio::is_audio_ext(&omr::ext_of(path)) {
         let smf = crate::audio_server::transcribe(path, o.progress.as_ref(), o.log).map_err(|e| {
