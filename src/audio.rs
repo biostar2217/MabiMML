@@ -1621,6 +1621,43 @@ fn song_parts(lr: [Vec<f32>; 2], sr: u32, keep_instruments: bool, prog: Option<&
     // 멜로디 라인 유지인데 보컬이 거의 없는 곡(OST·기악곡): 보컬 갈래에서 찾은 음은 잔음뿐이라 멜로디가 비어 버린다
     // (12-03 제보 '광화수월': 마디 30%가 빈 멜로디) → 나머지 악기에서 가장 두드러진 선율 줄을 멜로디로
     let mut vocal_missing = false;
+    // 원곡 악기 유지인데 보컬이 거의 없는 곡(OST·기악곡): 멜로디를 보컬 갈래에서만 찾아 음이 수십 개뿐이던 것
+    // (12-03 8600 시험: 기악곡 멜로디 42~96음) → 기타·피아노·나머지 갈래를 합친 소리에서 가장 두드러진 선율 줄을 멜로디로
+    if keep_instruments && stems.len() >= 6 {
+        let secs = stems[3].len() as f64 / crate::audio_sep::SR as f64;
+        let vi = parts.iter().position(|p| p.name.starts_with("Vocal"));
+        let cover = vi.map(|i| parts[i].notes.iter().map(|n| n.end - n.start).sum::<f64>()).unwrap_or(0.0) / secs.max(1.0);
+        say(&format!("보컬: 크기 {:.0}%, 음이 울리는 시간 {:.0}%", share(3) * 100.0, cover * 100.0));
+        {
+            if let Some(p) = prog {
+                p.check().map_err(|_| "취소했습니다".to_string())?;
+                p.set(Some(0.97), Some("선율 악기에서 멜로디 줄 찾는 중"));
+            }
+            let a = resample(&stems[2], crate::audio_sep::SR, BP_SR);
+            let mut pool = bp_notes(&bp_infer_with(&a, prog, false)?, &poly);
+            for p in parts.iter().filter(|p| p.name == "Guitar" || p.name == "Piano") {
+                pool.extend(p.notes.iter().copied());
+            }
+            pool.sort_by(|a, b| a.start.total_cmp(&b.start));
+            let lead = lead_line(&pool, 55, 0.095);
+            let lead_cover = lead.iter().map(|n| n.end - n.start).sum::<f64>() / secs.max(1.0);
+            let weak = share(3) < VOCAL_MIN_SHARE || cover < VOCAL_MIN_COVER;
+            if weak && lead.len() >= 16 && lead_cover > cover * 1.5 {
+                say(&format!("보컬이 거의 없는 곡이라 멜로디를 원곡 선율 악기에서 찾음 (음 {}개)", lead.len()));
+                match vi {
+                    Some(i) => parts[i].notes = lead,
+                    None => parts.insert(0, Part { name: "Vocal (flute)".into(), program: 73, notes: lead, pedals: vec![], drum: false }),
+                }
+                vocal_missing = true;
+            } else if let Some(i) = vi {
+                // 보컬(또는 보컬 갈래에 섞인 독주 악기)이 오래 쉬는 곳은 선율 악기 줄로 채운다 (멜로디 라인 유지와 같게)
+                let (n, gaps) = fill_melody_gaps(&mut parts[i].notes, &lead, secs, MELODY_GAP);
+                if n > 0 {
+                    say(&format!("멜로디가 {:.0}초 넘게 빈 곳 {}군데를 원곡 선율 악기에서 찾은 줄로 채움 (음 {}개)", MELODY_GAP, gaps, n));
+                }
+            }
+        }
+    }
     if !keep_instruments {
         let secs = stems[3].len() as f64 / crate::audio_sep::SR as f64;
         let vi = parts.iter().position(|p| p.name == "Vocal");

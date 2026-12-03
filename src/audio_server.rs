@@ -527,7 +527,8 @@ fn submit_and_wait(path_or_url: &str, prog: Option<&Arc<Progress>>, log: Log, ba
         send(post_retry(|| ag.post(&format!("{}/api/v1/jobs", base)).set("Content-Type", "audio/wav").set("X-Filename", &enc).set("X-Client-Id", &cid).set("X-Speed", &spd).set("X-Backing", want_backing).send_bytes(&bytes), prog))?
     };
     if let Some(n) = created.get("remaining_today").and_then(|v| v.as_i64()) {
-        say(&format!("오늘 남은 고품질 채보 횟수: {}번 (한국 시간 자정에 다시 채워져요)", n));
+        let kind = if spd == "fast" { "고품질" } else { "중간 품질" };
+        say(&format!("오늘 남은 {} 채보 횟수: {}번 (한국 시간 자정에 다시 채워져요)", kind, n));
     }
     let id = created.get("job_id").and_then(|v| v.as_str()).ok_or("채보 서버가 작업 번호를 주지 않았습니다")?.to_string();
     let cancel = |ag: &ureq::Agent| {
