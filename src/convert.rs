@@ -226,18 +226,21 @@ pub fn load_song(path: &str, o: &LoadOpts) -> Res<Song> {
             return load_song(&f.to_string_lossy(), &audio_opts(o, o.audio_mode, o.audio_ai, None));
         }
     }
-    // 자동 (추천): 서버 결과로 노래 곡 / 연주곡을 골라 채보, 서버를 못 쓰면 내 PC 노래 방식
-    if o.audio_mode == crate::audio::AudioMode::Auto && crate::audio::is_audio_ext(&omr::ext_of(path)) {
+    // 보컬 있음/없음 (자동): 서버 결과로 그 안에서 알맞은 방식을 골라 채보, 서버를 못 쓰면 내 PC 방식
+    if o.audio_mode.is_auto() && crate::audio::is_audio_ext(&omr::ext_of(path)) {
         let cancelled = || o.progress.as_ref().is_some_and(|p| p.is_cancelled());
-        let smf = match crate::audio_auto::transcribe_auto(path, o.progress.as_ref(), o.log) {
-            Ok(v) => v,
+        let vocal = o.audio_mode == crate::audio::AudioMode::Auto;
+        let smf = match crate::audio_auto::transcribe_auto(path, vocal, o.progress.as_ref(), o.log) {
+            Ok(crate::audio_auto::AutoOut::Smf(v)) => v,
+            Ok(crate::audio_auto::AutoOut::Local(m)) => return load_song(path, &audio_opts(o, m, false, None)),
             Err(_) if cancelled() => return Err(ConvError::Cancelled),
             Err(crate::audio_auto::AutoErr::Fail(e)) => return Err(ConvError::Msg(e)),
             Err(crate::audio_auto::AutoErr::Fallback(e)) => {
+                let (m, what) = if vocal { (crate::audio::AudioMode::Song, "노래") } else { (crate::audio::AudioMode::General, "일반") };
                 if let Some(l) = o.log {
-                    l(&format!("자동: 고품질 서버를 쓸 수 없어 내 PC 노래 방식으로 채보합니다 ({})", e));
+                    l(&format!("자동: 고품질 서버를 쓸 수 없어 내 PC {} 방식으로 채보합니다 ({})", what, e));
                 }
-                return load_song(path, &audio_opts(o, crate::audio::AudioMode::Song, false, None));
+                return load_song(path, &audio_opts(o, m, false, None));
             }
         };
         let mut song = crate::midi_io::read_midi_bytes(&smf, o.pedal, o.expression)?;

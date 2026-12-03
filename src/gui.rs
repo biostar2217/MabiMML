@@ -4418,7 +4418,7 @@ impl App {
                 // 인원을 정해 두었으면 악기를 합쳐 베이스가 다른 악기에 묻히므로 음원 합주는 '자동'(악기마다 한 명)
                 self.saved.players = PLAYER_CHOICES[0].into();
             }
-            crate::audio::AudioMode::Song | crate::audio::AudioMode::Server | crate::audio::AudioMode::Auto => self.saved.ensemble = false,
+            crate::audio::AudioMode::Song | crate::audio::AudioMode::Server | crate::audio::AudioMode::Auto | crate::audio::AudioMode::AutoInst => self.saved.ensemble = false,
             _ => {}
         }
     }
@@ -4478,8 +4478,9 @@ impl App {
             ui.label(RichText::new("2. 채보 방식").font(theme::bold(13.0)).color(p.wine));
             use crate::audio::AudioMode as M;
             // 곡 종류부터 고르게 (이름 · 어디서 · 설명)
-            let rows: [(M, &str, &str); 9] = [
-                (M::Auto, "자동 (추천)", "곡을 들어 보고 노래 곡이면 멜로디·코드 악보, 보컬 없는 곡이면 OST 방식으로 알아서 · 서버를 못 쓰면 내 PC 노래 방식 · 고품질 횟수에 세요"),
+            let rows: [(M, &str, &str); 10] = [
+                (M::Auto, "보컬 있음 (추천)", "노래가 있는 곡 · 밴드·빠른 곡인지 알아서 보고 멜로디·코드 악보로 · 서버를 못 쓰면 내 PC 노래 방식 · 고품질 횟수에 세요"),
+                (M::AutoInst, "보컬 없음 (추천)", "연주곡·OST·피아노 곡 · 빠른 곡·피아노 독주인지 알아서 보고 맞는 방식으로 · 서버를 못 쓰면 내 PC 일반 방식 · 고품질 횟수에 세요"),
                 (M::Server, "노래 곡 · 고품질 (서버)", "멜로디·코드 악보를 깔끔하게 만들어요 · 6분까지 · 박은 내 PC에서 보정(처음 한 번 약 35MB 받음, 못 받으면 서버 박)"),
                 (M::ServerBand, "밴드 곡 · 고품질 합주 (서버 + 내 PC)", "멜로디·코드는 서버, 베이스·드럼은 내 PC에서 나눠 악기별 합주로 · 고품질 횟수에 같이 세요"),
                 (M::ServerOst, "OST · 고품질 합주 (서버 + 내 PC)", "보컬 없는 곡: 주선율을 악기 소리에서도 찾아 멜로디·반주·베이스 합주로 · 고품질 횟수에 같이 세요"),
@@ -4516,55 +4517,41 @@ impl App {
                     }
                 }
             }
-            for (m, name, desc) in rows {
+            // 보컬 있음/없음만 고르면 그 안에서 알맞은 방식을 알아서 (남븝님 12-03: '자동' 대신)
+            let (autos, manual) = rows.split_at(2);
+            for &(m, name, desc) in autos {
                 ui.horizontal(|ui| {
                     ui.radio_value(&mut mode, m, RichText::new(name).strong());
                     ui.label(RichText::new(desc).size(12.0).color(p.muted));
                 });
-                // 고품질 속도는 서버 방식들 바로 아래에 (남븝님 12-03: 내 PC 방식들 위로)
-                if m == M::ServerRhythm {
-                    if mode.uses_server() {
-                        // 고품질 속도: 저속(대기열) / 고속(런포드). 남은 횟수는 서버에서 받은 값
-                        let known = self.quota.is_some();
-                        let q = self.quota.clone().unwrap_or_default();
-                        let mut spd = crate::audio_server::speed();
-                        let before = spd.clone();
-                        let count = |x: Option<(i64, i64)>| x.map(|(r, l)| format!(" · 오늘 {}/{} 남음", r, l)).unwrap_or_default();
+            }
+            ui.add_space(2.0);
+            let shown = egui::CollapsingHeader::new(RichText::new("방식 직접 고르기").size(12.5).color(p.muted))
+                .id_salt("yt_manual_modes")
+                .default_open(!mode.is_auto())
+                .show(ui, |ui| {
+                    for &(m, name, desc) in manual {
                         ui.horizontal(|ui| {
-                            ui.label("   고품질 속도");
-                            ui.radio_value(&mut spd, "slow".to_string(), format!("저속 (차례 기다림){}", count(q.slow)));
-                            ui.add_enabled_ui(q.fast_available, |ui| {
-                                // 아직 못 받았으면 '확인 중', 서버가 닫혀 있다고 답했을 때만 '준비 중'
-                                let label = if q.fast_available {
-                                    format!("고속{}", count(q.fast))
-                                } else if known {
-                                    "고속 (준비 중)".to_string()
-                                } else {
-                                    "고속 (확인 중…)".to_string()
-                                };
-                                ui.radio_value(&mut spd, "fast".to_string(), label);
-                            });
+                            ui.radio_value(&mut mode, m, RichText::new(name).strong());
+                            ui.label(RichText::new(desc).size(12.0).color(p.muted));
                         });
-                        if !known {
-                            if let Some(e) = &self.quota_err {
-                                ui.label(RichText::new(format!("   {} · 10초 뒤 다시 확인해요", e)).size(12.0).color(p.muted));
+                        // 고품질 속도는 서버 방식들 바로 아래에 (남븝님 12-03: 내 PC 방식들 위로)
+                        if m == M::ServerRhythm {
+                            if mode.uses_server() {
+                                self.speed_ui(ui);
                             }
-                        }
-                        // 아직 못 받았을 땐 저장된 '고속'을 지우지 않는다 (예전엔 받기 전에 저속으로 바꿔 저장해 버림)
-                        if known && !q.fast_available && spd == "fast" {
-                            spd = "slow".into();
-                        }
-                        if spd != before {
-                            let mut cfg = config::load();
-                            cfg.insert("ss2_speed".into(), json!(spd));
-                            config::save(&cfg);
+                            // 위: 고품질(서버) 묶음 / 아래: 내 PC 방식 묶음
+                            ui.add_space(2.0);
+                            ui.separator();
+                            ui.add_space(2.0);
                         }
                     }
-                    // 위: 고품질(서버) 묶음 / 아래: 내 PC 방식 묶음
-                    ui.add_space(2.0);
-                    ui.separator();
-                    ui.add_space(2.0);
-                }
+                })
+                .body_returned
+                .is_some();
+            // 접어 두었으면 속도 줄은 자동 방식 바로 아래에
+            if !shown && mode.uses_server() {
+                self.speed_ui(ui);
             }
             // 6분 넘는 곡: 서버 방식이면 채보할 구간을 고른다 (되풀이 곡은 한 바퀴 추천)
             if mode.uses_server() {
@@ -4633,6 +4620,46 @@ impl App {
         }
         self.yt_open = open;
     }
+    /// 고품질 속도 줄: 저속(대기열) / 고속(런포드). 남은 횟수는 서버에서 받은 값
+    fn speed_ui(&mut self, ui: &mut Ui) {
+        let p = self.pal;
+        // 고품질 속도: 저속(대기열) / 고속(런포드). 남은 횟수는 서버에서 받은 값
+        let known = self.quota.is_some();
+        let q = self.quota.clone().unwrap_or_default();
+        let mut spd = crate::audio_server::speed();
+        let before = spd.clone();
+        let count = |x: Option<(i64, i64)>| x.map(|(r, l)| format!(" · 오늘 {}/{} 남음", r, l)).unwrap_or_default();
+        ui.horizontal(|ui| {
+            ui.label("   고품질 속도");
+            ui.radio_value(&mut spd, "slow".to_string(), format!("저속 (차례 기다림){}", count(q.slow)));
+            ui.add_enabled_ui(q.fast_available, |ui| {
+                // 아직 못 받았으면 '확인 중', 서버가 닫혀 있다고 답했을 때만 '준비 중'
+                let label = if q.fast_available {
+                    format!("고속{}", count(q.fast))
+                } else if known {
+                    "고속 (준비 중)".to_string()
+                } else {
+                    "고속 (확인 중…)".to_string()
+                };
+                ui.radio_value(&mut spd, "fast".to_string(), label);
+            });
+        });
+        if !known {
+            if let Some(e) = &self.quota_err {
+                ui.label(RichText::new(format!("   {} · 10초 뒤 다시 확인해요", e)).size(12.0).color(p.muted));
+            }
+        }
+        // 아직 못 받았을 땐 저장된 '고속'을 지우지 않는다 (예전엔 받기 전에 저속으로 바꿔 저장해 버림)
+        if known && !q.fast_available && spd == "fast" {
+            spd = "slow".into();
+        }
+        if spd != before {
+            let mut cfg = config::load();
+            cfg.insert("ss2_speed".into(), json!(spd));
+            config::save(&cfg);
+        }
+    }
+
     /// 채보 창의 구간 칸: 파일이 바뀌면 뒤에서 길이를 재고(6분 넘으면 되풀이를 찾아 추천), 6분 넘을 때만 칸을 보인다
     fn section_ui(&mut self, ui: &mut Ui) {
         let p = self.pal;
@@ -4724,7 +4751,7 @@ impl App {
         let Some((mode, section, style)) = self.audio_req.take() else { return };
         let show = match mode {
             M::Server | M::ServerBand | M::ServerRhythm => true,
-            M::Auto => crate::audio_auto::last_route() == Some(crate::audio_auto::AutoRoute::Song),
+            M::Auto | M::AutoInst => matches!(crate::audio_auto::last_route(), Some(crate::audio_auto::AutoRoute::Song | crate::audio_auto::AutoRoute::Band | crate::audio_auto::AutoRoute::Rhythm)),
             _ => false,
         };
         if !show || !crate::audio::is_audio_ext(&crate::omr::ext_of(path)) {

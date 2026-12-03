@@ -40,14 +40,18 @@ pub enum AudioMode {
     ServerOst,
     /// 리듬게임곡 고품질: 밴드 곡 고품질 합주 + Beat This! 박·마디에 맞추기(절반 빠르기 고침) + 신스 리드도 멜로디로
     ServerRhythm,
-    /// 자동 (추천): 서버 결과의 보컬 비율로 노래 곡(고품질 서버) / 연주곡(OST 고품질)을 알아서 고름.
+    /// 보컬 있음 (자동): 서버 결과로 노래 곡 고품질 / 밴드 곡 / 리듬게임곡 중 알아서 고름.
     /// 서버가 안 되면 내 PC 노래 방식으로 (audio_auto.rs)
     Auto,
+    /// 보컬 없음 (자동): 서버 결과로 OST 고품질 / 리듬게임곡 / 피아노 곡(내 PC) 중 알아서 고름.
+    /// 서버가 안 되면 내 PC 일반 방식으로 (audio_auto.rs)
+    AutoInst,
 }
 
 impl AudioMode {
-    pub const ALL: [AudioMode; 9] = [
+    pub const ALL: [AudioMode; 10] = [
         AudioMode::Auto,
+        AudioMode::AutoInst,
         AudioMode::Piano,
         AudioMode::Song,
         AudioMode::SongInst,
@@ -57,9 +61,13 @@ impl AudioMode {
         AudioMode::ServerRhythm,
         AudioMode::General,
     ];
+    /// 보컬 있음/없음만 고르는 자동 방식
+    pub fn is_auto(self) -> bool {
+        matches!(self, AudioMode::Auto | AudioMode::AutoInst)
+    }
     /// 채보 서버를 쓰는 방식 (하루 횟수에 셈)
     pub fn uses_server(self) -> bool {
-        matches!(self, AudioMode::Server | AudioMode::ServerBand | AudioMode::ServerOst | AudioMode::ServerRhythm | AudioMode::Auto)
+        matches!(self, AudioMode::Server | AudioMode::ServerBand | AudioMode::ServerOst | AudioMode::ServerRhythm | AudioMode::Auto | AudioMode::AutoInst)
     }
     pub fn label(self) -> &'static str {
         match self {
@@ -71,7 +79,8 @@ impl AudioMode {
             AudioMode::ServerBand => "밴드 곡 고품질 합주 (서버 + 내 PC)",
             AudioMode::ServerOst => "OST 고품질 (서버 + 내 PC)",
             AudioMode::ServerRhythm => "리듬게임곡 고품질 (서버 + 내 PC)",
-            AudioMode::Auto => "자동 (추천)",
+            AudioMode::Auto => "보컬 있음 (자동)",
+            AudioMode::AutoInst => "보컬 없음 (자동)",
         }
     }
     pub fn key(self) -> &'static str {
@@ -85,6 +94,7 @@ impl AudioMode {
             AudioMode::ServerOst => "server-ost",
             AudioMode::ServerRhythm => "server-rhythm",
             AudioMode::Auto => "auto",
+            AudioMode::AutoInst => "auto-inst",
         }
     }
     pub fn from_key(s: &str) -> AudioMode {
@@ -96,7 +106,8 @@ impl AudioMode {
             "server-band" => AudioMode::ServerBand,
             "server-ost" => AudioMode::ServerOst,
             "server-rhythm" => AudioMode::ServerRhythm,
-            "auto" => AudioMode::Auto,
+            "auto" | "auto-vocal" => AudioMode::Auto,
+            "auto-inst" => AudioMode::AutoInst,
             _ => AudioMode::Piano,
         }
     }
@@ -182,7 +193,7 @@ fn need_files(mode: AudioMode) -> Vec<&'static str> {
         AudioMode::Song => v.extend(["scnet.int8.onnx", "basic_pitch.onnx", "crepe_tiny.onnx"]),
         AudioMode::SongInst => v.extend(["htdemucs_6s_core.onnx", "basic_pitch.onnx", "crepe_tiny.onnx"]),
         AudioMode::ServerBand | AudioMode::ServerOst | AudioMode::ServerRhythm => v.extend(["htdemucs_6s_core.onnx", "basic_pitch.onnx"]),
-        AudioMode::Server | AudioMode::Auto => return vec![],
+        AudioMode::Server | AudioMode::Auto | AudioMode::AutoInst => return vec![],
     }
     v
 }
@@ -322,7 +333,7 @@ pub fn ensure_files(mode: AudioMode, prog: Option<&Arc<Progress>>, log: Log) -> 
     Ok(())
 }
 pub fn missing_files(mode: AudioMode) -> Vec<&'static str> {
-    if matches!(mode, AudioMode::Server | AudioMode::Auto) {
+    if matches!(mode, AudioMode::Server | AudioMode::Auto | AudioMode::AutoInst) {
         return vec![];
     }
     let mut need = vec!["onnxruntime.dll"];
@@ -331,7 +342,7 @@ pub fn missing_files(mode: AudioMode) -> Vec<&'static str> {
         AudioMode::General => "basic_pitch.onnx",
         AudioMode::Song => "scnet.int8.onnx",
         AudioMode::SongInst | AudioMode::ServerBand | AudioMode::ServerOst | AudioMode::ServerRhythm => "htdemucs_6s_core.onnx",
-        AudioMode::Server | AudioMode::Auto => unreachable!(),
+        AudioMode::Server | AudioMode::Auto | AudioMode::AutoInst => unreachable!(),
     });
     if matches!(mode, AudioMode::Song | AudioMode::SongInst | AudioMode::ServerBand | AudioMode::ServerOst | AudioMode::ServerRhythm) {
         need.push("basic_pitch.onnx");
@@ -1295,7 +1306,7 @@ pub fn transcribe_parts(path: &str, mode: AudioMode, prog: Option<&Arc<Progress>
             AudioMode::General => 0.03,
             AudioMode::Song => 1.0,
             AudioMode::SongInst => 0.7,
-            AudioMode::Server | AudioMode::ServerBand | AudioMode::ServerOst | AudioMode::ServerRhythm | AudioMode::Auto => 1.0,
+            AudioMode::Server | AudioMode::ServerBand | AudioMode::ServerOst | AudioMode::ServerRhythm | AudioMode::Auto | AudioMode::AutoInst => 1.0,
         };
         p.stage(0, Some((secs * per_sec).max(1.0)), "");
     }
@@ -1327,7 +1338,7 @@ pub fn transcribe_parts(path: &str, mode: AudioMode, prog: Option<&Arc<Progress>
         }
         AudioMode::Song => song_parts(lr, sr, false, prog, log),
         AudioMode::SongInst => song_parts(lr, sr, true, prog, log),
-        AudioMode::Server | AudioMode::ServerBand | AudioMode::ServerOst | AudioMode::ServerRhythm | AudioMode::Auto => Err("고품질(서버) 방식은 서버에서 채보합니다".to_string()),
+        AudioMode::Server | AudioMode::ServerBand | AudioMode::ServerOst | AudioMode::ServerRhythm | AudioMode::Auto | AudioMode::AutoInst => Err("고품질(서버) 방식은 서버에서 채보합니다".to_string()),
     }?;
     envs.push(("all", all_env));
     Ok((parts, drums, beats, chroma, envs))

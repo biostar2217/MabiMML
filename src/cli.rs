@@ -38,7 +38,7 @@ MIDI / MusicXML / 악보 PDF 파일을 PC판 마비노기 MML(MML@멜로디,화�
   --no-jabchiel              자브키엘의 악보집용 맞춤을 하지 않음
   --sustain all|bass|off     페달 처리
   --audiveris 경로           Audiveris 실행 파일 경로 (지정하면 기억)
-  --audio-mode auto|piano|song|song-inst|server|server-band|server-ost|server-rhythm|general  음원(mp3·m4a·wav)·링크 채보 방식: 자동(서버가 노래/연주곡을 골라 줌, 안 되면 내 PC 노래 방식) / 피아노 곡 / 노래·밴드(멜로디 라인 유지) / 노래·밴드(원곡 악기 유지, 악기별 합주) / 고품질(서버, 하루 10곡, 6분까지) / 밴드 곡 고품질 합주(서버+내 PC) / OST 고품질(서버+내 PC) / 리듬게임곡 고품질(서버+내 PC) / 일반
+  --audio-mode auto|auto-inst|piano|song|song-inst|server|server-band|server-ost|server-rhythm|general  음원(mp3·m4a·wav)·링크 채보 방식: 보컬 있음(auto, 서버 결과로 노래·밴드·리듬게임곡을 알아서, 안 되면 내 PC 노래 방식) / 보컬 없음(auto-inst, OST·리듬게임곡·피아노를 알아서, 안 되면 내 PC 일반) / 피아노 곡 / 노래·밴드(멜로디 라인 유지) / 노래·밴드(원곡 악기 유지, 악기별 합주) / 고품질(서버, 하루 10곡, 6분까지) / 밴드 곡 고품질 합주(서버+내 PC) / OST 고품질(서버+내 PC) / 리듬게임곡 고품질(서버+내 PC) / 일반
   --audio-start <초> --audio-end <초>  음원의 이 구간만 채보 (6분 넘는 곡)
   --arrange-style clean|groove|full  고품질(서버) 채보의 편곡 후보: 깔끔하게 / 원곡 리듬(기본) / 풍성하게
   --audio-auto-section       6분 넘는 음원 파일이면 되풀이를 찾아 추천 구간만 채보
@@ -216,7 +216,7 @@ fn parse(argv: &[String]) -> Result<Option<Args>, String> {
             "--audiveris" => a.audiveris = Some(val(&mut i)?),
             "--re-ocr" => a.re_ocr = true,
             "--audio-ai" => a.audio_ai = true,
-            "--audio-mode" => a.audio_mode = crate::audio::AudioMode::from_key(&choice(val(&mut i)?, &["auto", "piano", "general", "song", "song-inst", "server", "server-band", "server-ost", "server-rhythm"], "--audio-mode")?),
+            "--audio-mode" => a.audio_mode = crate::audio::AudioMode::from_key(&choice(val(&mut i)?, &["auto", "auto-vocal", "auto-inst", "piano", "general", "song", "song-inst", "server", "server-band", "server-ost", "server-rhythm"], "--audio-mode")?),
             "--audio-start" => a.audio_start = Some(val(&mut i)?.trim().parse().map_err(|_| "--audio-start: 초를 숫자로 적으세요".to_string())?),
             "--audio-end" => a.audio_end = Some(val(&mut i)?.trim().parse().map_err(|_| "--audio-end: 초를 숫자로 적으세요".to_string())?),
             "--audio-auto-section" => a.audio_auto_section = true,
