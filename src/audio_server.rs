@@ -552,7 +552,51 @@ fn submit_and_wait(path_or_url: &str, prog: Option<&Arc<Progress>>, log: Log, ba
 
 /// 서버 결과 받기. 시험용: 환경 변수 MABIMML_SS2_CACHE=폴더 이면 곡 이름.json 으로 저장해 두고 다음부터는
 /// 서버에 다시 보내지 않고 저장본을 쓴다 (대기열은 실제 사용자와 같이 쓰므로 시험 때 곡당 한 번만 보내려고)
-fn server_result(path_or_url: &str, prog: Option<&Arc<Progress>>, log: Log, backing: bool) -> Result<Value, String> {
+/// 자동 방식이 곡 종류를 보려고 받은 결과를 바로 이어 부르는 채보(고품질·OST)가 다시 쓰게 기억해 둠 (마지막 하나만).
+/// 열쇠는 경로·크기·고친 때, 반주(backing)까지 받은 결과는 반주 없이 묻는 쪽도 씀 → 서버에 두 번 보내지 않음
+static LAST_RESULT: std::sync::Mutex<Option<(String, bool, Value)>> = std::sync::Mutex::new(None);
+
+fn memo_key(path_or_url: &str) -> String {
+    match std::fs::metadata(path_or_url) {
+        Ok(m) => format!("{}|{}|{:?}", path_or_url, m.len(), m.modified().ok()),
+        Err(_) => path_or_url.trim().to_string(),
+    }
+}
+
+thread_local! {
+    static MEMO_ONLY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// 이 스레드에서는 기억해 둔 서버 결과만 쓰고 서버에 보내지 않는다 (편곡 후보 다시 만들기: 하루 횟수를 쓰지 않게)
+pub fn set_memo_only(on: bool) {
+    MEMO_ONLY.with(|m| m.set(on));
+}
+
+pub fn memo_only() -> bool {
+    MEMO_ONLY.with(|m| m.get())
+}
+
+pub(crate) fn server_result(path_or_url: &str, prog: Option<&Arc<Progress>>, log: Log, backing: bool) -> Result<Value, String> {
+    let key = memo_key(path_or_url);
+    if let Some((k, had_backing, v)) = LAST_RESULT.lock().ok().and_then(|m| m.clone()) {
+        if k == key && (had_backing || !backing) {
+            if let Some(l) = log {
+                l("방금 받은 서버 결과를 다시 씀 (서버에 다시 보내지 않음)");
+            }
+            return Ok(v);
+        }
+    }
+    if MEMO_ONLY.with(|m| m.get()) {
+        return Err("받아 둔 서버 결과가 없어요. 곡을 다시 채보해 주세요 (서버 횟수를 쓰지 않으려고 멈춤)".into());
+    }
+    let r = server_result_fetch(path_or_url, prog, log, backing);
+    if let (Ok(v), Ok(mut m)) = (&r, LAST_RESULT.lock()) {
+        *m = Some((key, backing, v.clone()));
+    }
+    r
+}
+
+fn server_result_fetch(path_or_url: &str, prog: Option<&Arc<Progress>>, log: Log, backing: bool) -> Result<Value, String> {
     let cache = std::env::var_os("MABIMML_SS2_CACHE").filter(|_| !crate::audio_yt::is_link(path_or_url));
     let Some(dir) = cache else {
         return submit_and_wait(path_or_url, prog, log, backing);
