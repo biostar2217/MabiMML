@@ -378,9 +378,38 @@ const FB_CENTER: [bool; 7] = [true, true, false, false, false, true, true];
 /// 공지사항 창 너비, 왼쪽 목록 너비, 높이
 const NT_W: f32 = 760.0;
 const NT_LIST_W: f32 = 260.0;
-const NT_H: f32 = 420.0;
+const NT_H: f32 = 480.0;
+/// 공지 본문 아래 댓글 쓰기 칸 높이
+const NT_WRITE_H: f32 = 104.0;
 /// 공지사항 버튼의 '새 공지' 빨간 점
 const NT_DOT: Color32 = Color32::from_rgb(0xE5, 0x39, 0x35);
+
+/// 공지 댓글 (2026-12-04): 보이는 공지 하나의 댓글과 쓰기·지우기 진행 상태
+#[derive(Default)]
+struct NoticeComments {
+    /// 지금 목록이 어느 공지 것인지 (받는 중이면 받는 공지)
+    for_id: Option<u64>,
+    list: Option<Vec<notices::Comment>>,
+    err: Option<String>,
+    rx: Option<Receiver<(u64, Result<Vec<notices::Comment>, String>)>>,
+    /// 쓰는 중인 글
+    draft: String,
+    send_rx: Option<Receiver<(u64, Result<notices::Comment, String>)>>,
+    del_rx: Option<Receiver<(u64, Result<(), String>)>>,
+    /// '지울까요?'를 묻는 댓글 번호
+    confirm: Option<u64>,
+    /// 쓰기 칸 아래 안내 (글, 오류인지)
+    status: Option<(String, bool)>,
+}
+
+/// 공지 창에서 누른 댓글 동작
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum CommentAct {
+    Send,
+    AskDelete(u64),
+    CancelDelete,
+    Delete(u64),
+}
 
 /// 피드백 게시판 창의 화면
 #[derive(Clone, Debug, PartialEq)]
@@ -573,6 +602,8 @@ pub struct App {
     nt_unread: bool,
     /// 이번에 창을 열기 전까지 본 번호 (목록에 '새' 표시)
     nt_seen_before: u64,
+    /// 공지 댓글
+    nt_c: NoticeComments,
     download: Option<Download>,
     // 그림
     icon_tex: Option<egui::TextureHandle>,
@@ -717,6 +748,7 @@ impl App {
             nt_sel: None,
             nt_unread: false,
             nt_seen_before: 0,
+            nt_c: NoticeComments::default(),
             download: None,
             icon_tex: None,
             icon_theme: String::new(),
@@ -3895,13 +3927,152 @@ impl App {
         self.load_notices();
     }
 
+    /// 지금 오른쪽에 보이는 공지 번호
+    fn nt_current(&self) -> Option<u64> {
+        let list = self.nt_list.as_ref()?;
+        self.nt_sel.filter(|id| list.iter().any(|n| n.id == *id)).or_else(|| list.first().map(|n| n.id))
+    }
+
+    /// 공지 하나의 댓글을 뒤에서 받아 온다 (실패해도 다른 기능엔 영향 없음)
+    fn load_comments(&mut self, id: u64) {
+        if self.nt_c.rx.is_some() {
+            return;
+        }
+        if self.nt_c.for_id != Some(id) {
+            self.nt_c.list = None;
+            self.nt_c.confirm = None;
+            self.nt_c.status = None;
+        }
+        self.nt_c.for_id = Some(id);
+        self.nt_c.err = None;
+        let (tx, rx) = channel();
+        std::thread::spawn(move || {
+            let _ = tx.send((id, notices::fetch_comments(VERSION, &notices::notices_url(), id)));
+        });
+        self.nt_c.rx = Some(rx);
+    }
+
+    fn poll_comments(&mut self) {
+        if let Some(rx) = &self.nt_c.rx {
+            match rx.try_recv() {
+                Ok((id, r)) => {
+                    self.nt_c.rx = None;
+                    if self.nt_c.for_id == Some(id) {
+                        match r {
+                            Ok(list) => {
+                                // 목록 칸의 댓글 수도 받은 것에 맞춘다 (승인 대기 빼고)
+                                if list.len() < 200 {
+                                    if let Some(n) = self.nt_list.as_mut().and_then(|l| l.iter_mut().find(|n| n.id == id)) {
+                                        n.comment_count = list.iter().filter(|c| !c.pending).count() as u64;
+                                    }
+                                }
+                                self.nt_c.list = Some(list);
+                                self.nt_c.err = None;
+                            }
+                            Err(e) => self.nt_c.err = Some(e),
+                        }
+                    }
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.nt_c.rx = None;
+                    self.nt_c.err = Some(notices::COMMENTS_ERROR.into());
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            }
+        }
+        if let Some(rx) = &self.nt_c.send_rx {
+            let got = match rx.try_recv() {
+                Ok(v) => Some(v),
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => Some((0, Err(notices::comment_error_text("server_error")))),
+                Err(std::sync::mpsc::TryRecvError::Empty) => None,
+            };
+            if let Some((id, r)) = got {
+                self.nt_c.send_rx = None;
+                match r {
+                    Ok(c) => {
+                        self.nt_c.draft.clear();
+                        let text = if c.pending { "댓글을 올렸어요. 제작자가 확인한 뒤에 다른 사람에게 보여요" } else { "댓글을 올렸어요" };
+                        self.nt_c.status = Some((text.into(), false));
+                        if self.nt_c.for_id == Some(id) {
+                            self.load_comments(id);
+                        }
+                    }
+                    Err(e) => self.nt_c.status = Some((e, true)),
+                }
+            }
+        }
+        if let Some(rx) = &self.nt_c.del_rx {
+            let got = match rx.try_recv() {
+                Ok(v) => Some(v),
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => Some((0, Err(notices::comment_error_text("server_error")))),
+                Err(std::sync::mpsc::TryRecvError::Empty) => None,
+            };
+            if let Some((id, r)) = got {
+                self.nt_c.del_rx = None;
+                self.nt_c.confirm = None;
+                match r {
+                    Ok(()) => self.nt_c.status = Some(("댓글을 지웠어요".into(), false)),
+                    Err(e) => self.nt_c.status = Some((e, true)),
+                }
+                if self.nt_c.for_id == Some(id) {
+                    self.load_comments(id);
+                }
+            }
+        }
+    }
+
+    /// 댓글 쓰기·지우기 (네트워크는 뒤에서)
+    fn comment_act(&mut self, act: CommentAct) {
+        let Some(id) = self.nt_current() else {
+            return;
+        };
+        match act {
+            CommentAct::Send => {
+                if self.nt_c.send_rx.is_some() {
+                    return;
+                }
+                if let Err(code) = notices::check_comment(&self.nt_c.draft) {
+                    self.nt_c.status = Some((notices::comment_error_text(code), true));
+                    return;
+                }
+                let (nick, body) = (self.fb_nick.clone(), self.nt_c.draft.clone());
+                let (tx, rx) = channel();
+                std::thread::spawn(move || {
+                    let _ = tx.send((id, notices::post_comment(VERSION, &notices::notices_url(), id, &nick, &body)));
+                });
+                self.nt_c.send_rx = Some(rx);
+                self.nt_c.status = Some(("보내는 중…".into(), false));
+            }
+            CommentAct::AskDelete(cid) => self.nt_c.confirm = Some(cid),
+            CommentAct::CancelDelete => self.nt_c.confirm = None,
+            CommentAct::Delete(cid) => {
+                if self.nt_c.del_rx.is_some() {
+                    return;
+                }
+                let (tx, rx) = channel();
+                std::thread::spawn(move || {
+                    let _ = tx.send((id, notices::delete_comment(VERSION, &notices::notices_url(), id, cid)));
+                });
+                self.nt_c.del_rx = Some(rx);
+                self.nt_c.status = Some(("지우는 중…".into(), false));
+            }
+        }
+    }
+
     fn notices_window(&mut self, ctx: &egui::Context) {
         self.poll_notices();
-        if self.nt_rx.is_some() {
+        self.poll_comments();
+        if self.nt_rx.is_some() || self.nt_c.rx.is_some() || self.nt_c.send_rx.is_some() || self.nt_c.del_rx.is_some() {
             ctx.request_repaint_after(Duration::from_millis(150));
         }
         if !self.nt_open {
             return;
+        }
+        // 보이는 공지가 바뀌면 그 공지의 댓글을 받는다
+        if let Some(cur) = self.nt_current() {
+            if self.nt_c.for_id != Some(cur) && self.nt_c.rx.is_none() {
+                self.load_comments(cur);
+            }
         }
         // 열어 본 공지는 읽은 것으로
         if let Some(list) = &self.nt_list {
@@ -3913,6 +4084,8 @@ impl App {
         let mut open = true;
         let mut pick: Option<u64> = None;
         let mut reload = false;
+        let mut acts: Vec<CommentAct> = Vec::new();
+        let mut draft = std::mem::take(&mut self.nt_c.draft);
         egui::Window::new("공지사항")
             .id(egui::Id::new("notice_board"))
             .open(&mut open)
@@ -3922,13 +4095,20 @@ impl App {
             .collapsible(false)
             .show(ctx, |ui| {
                 ui.set_width(NT_W);
-                self.notices_ui(ui, &mut pick, &mut reload);
+                self.notices_ui(ui, &mut pick, &mut reload, &mut draft, &mut acts);
             });
+        self.nt_c.draft = draft;
         if let Some(id) = pick {
             self.nt_sel = Some(id);
         }
         if reload {
             self.load_notices();
+            if let Some(cur) = self.nt_current() {
+                self.load_comments(cur);
+            }
+        }
+        for a in acts {
+            self.comment_act(a);
         }
         if !open {
             self.nt_open = false;
@@ -3936,7 +4116,7 @@ impl App {
     }
 
     /// 공지 창 안: 왼쪽 목록(고정·날짜·제목), 오른쪽 본문
-    fn notices_ui(&self, ui: &mut Ui, pick: &mut Option<u64>, reload: &mut bool) {
+    fn notices_ui(&self, ui: &mut Ui, pick: &mut Option<u64>, reload: &mut bool, draft: &mut String, acts: &mut Vec<CommentAct>) {
         let p = self.pal;
         let loading = self.nt_rx.is_some();
         ui.horizontal(|ui| {
@@ -3996,7 +4176,10 @@ impl App {
                         let t = fit_text(ui, &n.title, &f, rect.right() - x - 6.0);
                         painter.with_clip_rect(rect).text(egui::pos2(x, y1), egui::Align2::LEFT_CENTER, t, f, p.ink);
                         let date = feedback::short_time(&n.created_at);
-                        painter.text(egui::pos2(rect.left() + 8.0, rect.top() + 34.0), egui::Align2::LEFT_CENTER, date, small.clone(), p.muted);
+                        let g = painter.text(egui::pos2(rect.left() + 8.0, rect.top() + 34.0), egui::Align2::LEFT_CENTER, date, small.clone(), p.muted);
+                        if n.comment_count > 0 {
+                            painter.text(egui::pos2(g.right() + 8.0, rect.top() + 34.0), egui::Align2::LEFT_CENTER, format!("댓글 {}", n.comment_count), small.clone(), p.wine);
+                        }
                         if resp.clicked() {
                             *pick = Some(n.id);
                         }
@@ -4023,7 +4206,7 @@ impl App {
                     }
                     ui.label(RichText::new(meta).size(12.0).color(p.muted));
                     ui.separator();
-                    egui::ScrollArea::vertical().id_salt(("nt_body", n.id)).max_height(NT_H - 64.0).auto_shrink([false, false]).show(ui, |ui| {
+                    egui::ScrollArea::vertical().id_salt(("nt_body", n.id)).max_height(NT_H - 64.0 - NT_WRITE_H).auto_shrink([false, false]).show(ui, |ui| {
                         for line in n.body.lines() {
                             if line.trim().is_empty() {
                                 ui.add_space(8.0);
@@ -4046,8 +4229,111 @@ impl App {
                                 }
                             });
                         }
+                        ui.add_space(14.0);
+                        self.comments_list_ui(ui, n, acts);
                     });
+                    ui.separator();
+                    self.comment_write_ui(ui, draft, acts);
                 });
+            });
+        });
+    }
+
+    /// 공지 본문 아래: 댓글 목록 (닉네임, 제작자 표시, 시각, 내용, 내 댓글 지우기)
+    fn comments_list_ui(&self, ui: &mut Ui, n: &notices::Notice, acts: &mut Vec<CommentAct>) {
+        let p = self.pal;
+        let c = &self.nt_c;
+        let mine_list = c.list.as_ref().filter(|_| c.for_id == Some(n.id));
+        let shown = mine_list.map(|l| l.iter().filter(|x| !x.pending).count() as u64).unwrap_or(n.comment_count);
+        let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 1.0), egui::Sense::hover());
+        ui.painter().line_segment([rect.left_center(), rect.right_center()], egui::Stroke::new(1.0f32, p.line));
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(format!("댓글 {}", shown)).font(theme::bold(13.5)).color(p.ink));
+            if c.rx.is_some() {
+                ui.label(RichText::new("불러오는 중…").size(11.5).color(p.muted));
+            }
+        });
+        if let Some(e) = &c.err {
+            ui.label(RichText::new(e).size(12.5).color(p.muted));
+            return;
+        }
+        let Some(list) = mine_list else {
+            return;
+        };
+        if list.is_empty() {
+            ui.label(RichText::new("아직 댓글이 없어요. 첫 댓글을 남겨 보세요").size(12.5).color(p.muted));
+            return;
+        }
+        let deleting = c.del_rx.is_some();
+        for cm in list {
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                ui.label(RichText::new(&cm.nickname).font(theme::bold(12.5)).color(if cm.is_admin { p.wine } else { p.ink }));
+                if cm.is_admin {
+                    ui.label(RichText::new(" 제작자 ").font(theme::bold(11.0)).color(Color32::WHITE).background_color(p.wine));
+                }
+                if cm.mine {
+                    ui.label(RichText::new("내 댓글").size(11.0).color(p.muted));
+                }
+                if cm.pending {
+                    ui.label(RichText::new("승인 대기").font(theme::bold(11.0)).color(theme::WARN))
+                        .on_hover_text("제작자가 확인한 뒤에 다른 사람에게 보여요");
+                }
+                ui.label(RichText::new(feedback::short_time(&cm.created_at)).size(11.0).color(p.muted));
+                if cm.mine && !cm.is_admin {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if c.confirm == Some(cm.id) {
+                            if ui.small_button("취소").clicked() {
+                                acts.push(CommentAct::CancelDelete);
+                            }
+                            if ui.add_enabled(!deleting, egui::Button::new(RichText::new("지우기").size(11.5).color(theme::OVER)).small()).clicked() {
+                                acts.push(CommentAct::Delete(cm.id));
+                            }
+                            ui.label(RichText::new("지울까요?").size(11.5).color(theme::OVER));
+                        } else if ui.small_button("지우기").on_hover_text("내 댓글 지우기").clicked() {
+                            acts.push(CommentAct::AskDelete(cm.id));
+                        }
+                    });
+                }
+            });
+            ui.add(egui::Label::new(RichText::new(&cm.body).size(13.0).color(p.ink)).wrap());
+        }
+    }
+
+    /// 공지 창 아래쪽: 댓글 쓰기 칸 (닉네임은 의견 보내기 닉네임, 300자 카운터, 보내기)
+    fn comment_write_ui(&self, ui: &mut Ui, draft: &mut String, acts: &mut Vec<CommentAct>) {
+        let p = self.pal;
+        let c = &self.nt_c;
+        let nick = feedback::nickname(&self.fb_nick);
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(format!("닉네임: {}", nick)).size(11.5).color(p.muted))
+                .on_hover_text("피드백 보내기에서 쓰는 닉네임이에요. 비우면 '익명'");
+        });
+        let sending = c.send_rx.is_some();
+        ui.add(
+            egui::TextEdit::multiline(draft)
+                .id_salt("nt_comment_draft")
+                .hint_text("공지에 댓글 쓰기")
+                .desired_rows(2)
+                .desired_width(f32::INFINITY)
+                .char_limit(notices::MAX_COMMENT)
+                .interactive(!sending),
+        );
+        let len = draft.trim().chars().count();
+        ui.horizontal(|ui| {
+            if let Some((text, is_err)) = &c.status {
+                let t = fit_text(ui, text, &egui::FontId::proportional(12.0), ui.available_width() - 130.0);
+                ui.label(RichText::new(t).size(12.0).color(if *is_err { theme::OVER } else { theme::OK })).on_hover_text(text);
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let can = !sending && len > 0 && len <= notices::MAX_COMMENT;
+                if ui.add_enabled(can, egui::Button::new(if sending { "보내는 중…" } else { "보내기" })).clicked() {
+                    acts.push(CommentAct::Send);
+                }
+                let col = if len > notices::MAX_COMMENT { theme::OVER } else if len + 30 > notices::MAX_COMMENT { theme::WARN } else { p.muted };
+                ui.label(RichText::new(format!("{}/{}", len, notices::MAX_COMMENT)).size(11.5).color(col));
             });
         });
     }
@@ -5228,6 +5514,10 @@ impl App {
         let edit_shot = std::env::var_os("MABIMML_SHOT_EDIT").is_some();
         let audio_shot = std::env::var_os("MABIMML_SHOT_AUDIO").is_some();
         let notice_shot = std::env::var_os("MABIMML_SHOT_NOTICES").is_some();
+        // 공지 댓글: MABIMML_SHOT_COMMENTS=full (쓰기·도배 제한·지우기) 또는 blocked (막힌 PC 안내)
+        let comment_shot = std::env::var("MABIMML_SHOT_COMMENTS").ok();
+        let cs = comment_shot.as_deref();
+        let c_busy = self.nt_rx.is_some() || self.nt_c.rx.is_some() || self.nt_c.send_rx.is_some() || self.nt_c.del_rx.is_some();
         let arrange_shot = std::env::var_os("MABIMML_SHOT_ARRANGE").is_some();
         let cand_busy = self.cands.as_ref().is_some_and(|c| c.busy.is_some());
         match step {
@@ -5282,6 +5572,69 @@ impl App {
                 shot = Some("편곡_3_풍성하게_고름.png");
             }
             9 if arrange_shot => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
+            // 시험용: 공지 댓글 (시험 서버 MABIMML_NOTICES_URL)
+            0 if cs.is_some() => {
+                if self.nt_rx.is_some() { again = true; }
+                wait_ms = 500;
+            }
+            1 if cs.is_some() => {
+                self.open_notices();
+                wait_ms = 800;
+            }
+            2 if cs.is_some() => {
+                // 댓글이 있는 공지를 오른쪽에
+                let pick = self.nt_list.as_ref().and_then(|l| l.iter().find(|n| n.comment_count > 0).or(l.first())).map(|n| n.id);
+                self.nt_sel = pick;
+                wait_ms = 300;
+            }
+            3 | 6 | 9 | 14 if cs.is_some() => {
+                if c_busy { again = true; wait_ms = 200; } else { wait_ms = 500; }
+            }
+            4 if cs.is_some() => {
+                self.nt_c.draft = if cs == Some("blocked") { "다시 써 볼게요".into() } else { "업데이트 고마워요! 새 기능 잘 쓸게요 :)".into() };
+                wait_ms = 400;
+            }
+            5 if cs == Some("blocked") => {
+                self.comment_act(CommentAct::Send);
+                wait_ms = 300;
+            }
+            5 if cs.is_some() => shot = Some("공지_댓글_1_목록과쓰기.png"),
+            7 if cs == Some("blocked") => shot = Some("공지_댓글_7_차단된_PC.png"),
+            8 if cs == Some("blocked") => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
+            7 if cs.is_some() => {
+                self.comment_act(CommentAct::Send);
+                wait_ms = 300;
+            }
+            8 if cs.is_some() => {
+                if c_busy { again = true; wait_ms = 200; } else { shot = Some("공지_댓글_3_보냄.png"); }
+            }
+            10 if cs.is_some() => {
+                // 1분 안에 또 쓰기 → 도배 제한 안내
+                self.nt_c.draft = "하나 더 써 볼게요".into();
+                self.comment_act(CommentAct::Send);
+                wait_ms = 300;
+            }
+            11 if cs.is_some() => {
+                if c_busy { again = true; wait_ms = 200; } else { shot = Some("공지_댓글_4_도배제한.png"); }
+            }
+            12 if cs.is_some() => {
+                let mine = self.nt_c.list.as_ref().and_then(|l| l.iter().rev().find(|c| c.mine)).map(|c| c.id);
+                if let Some(cid) = mine {
+                    self.comment_act(CommentAct::AskDelete(cid));
+                }
+                wait_ms = 400;
+            }
+            13 if cs.is_some() => shot = Some("공지_댓글_5_지우기확인.png"),
+            15 if cs.is_some() => {
+                if let Some(cid) = self.nt_c.confirm {
+                    self.comment_act(CommentAct::Delete(cid));
+                }
+                wait_ms = 300;
+            }
+            16 if cs.is_some() => {
+                if c_busy { again = true; wait_ms = 200; } else { shot = Some("공지_댓글_6_지움.png"); }
+            }
+            17 if cs.is_some() => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
             // 시험용: 공지사항 (시험 서버 MABIMML_NOTICES_URL, 빈 설정 MABIMML_CONFIG 로) 버튼 빨간 점 → 게시판 창
             0 if notice_shot => {
                 if self.nt_rx.is_some() {
