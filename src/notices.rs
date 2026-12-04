@@ -205,6 +205,7 @@ pub fn comment_error_text(code: &str) -> String {
         "disabled" => "댓글 쓰기가 잠시 꺼져 있어요. 나중에 다시 해 주세요".into(),
         "bad_request" => "보내는 모양이 맞지 않아요. 프로그램을 최신 버전으로 업데이트해 주세요".into(),
         "offline" => "서버에 연결하지 못했어요. 인터넷 연결을 확인해 주세요".into(),
+        "not_ready" => "댓글 기능을 준비하고 있어요. 조금 뒤에 다시 열어 주세요".into(),
         _ => "서버 오류로 처리하지 못했어요. 잠시 뒤 다시 해 주세요".into(),
     }
 }
@@ -226,7 +227,8 @@ fn error_code(code: u16, v: &Value) -> String {
             429 => "rate_limited",
             413 => "too_large",
             403 => "blocked",
-            404 => "notice_not_found",
+            // 서버가 error 없이 404 면 댓글 주소 자체가 없는 것(댓글 반영 전 서버)
+            404 => "not_ready",
             400 | 422 => "bad_request",
             503 => "disabled",
             _ => "server_error",
@@ -265,6 +267,7 @@ pub fn fetch_comments(version: &str, url: &str, notice: u64) -> Result<Vec<Comme
     if !(200..300).contains(&code) {
         return Err(match error_code(code, &v).as_str() {
             "notice_not_found" => comment_error_text("notice_not_found"),
+            "not_ready" => comment_error_text("not_ready"),
             "rate_limited" => "너무 자주 새로 고쳤어요. 잠시 뒤 다시 해 주세요".into(),
             _ => COMMENTS_ERROR.into(),
         });
@@ -300,11 +303,7 @@ pub fn delete_comment(version: &str, url: &str, notice: u64, comment: u64) -> Re
     if (200..300).contains(&code) && v.get("ok").and_then(|o| o.as_bool()) == Some(true) {
         return Ok(());
     }
-    let mut e = error_code(code, &v);
-    if code == 404 && e == "notice_not_found" && v.get("error").is_none() {
-        e = "comment_not_found".into();
-    }
-    Err(comment_error_text(&e))
+    Err(comment_error_text(&error_code(code, &v)))
 }
 
 /// 본문 한 줄을 (글자, 주소인지)로 나눈다. http:// · https:// 로 시작해 공백 전까지가 주소.
@@ -451,6 +450,10 @@ mod tests {
         }
         assert!(comment_error_text("too_large").contains("300"));
         assert_eq!(error_code(429, &Value::Null), "rate_limited");
+        // 댓글 반영 전 서버: FastAPI 기본 404 → '준비 중', 서버가 알려 준 404 는 그대로
+        assert_eq!(error_code(404, &serde_json::json!({"detail": "Not Found"})), "not_ready");
+        assert_eq!(error_code(404, &serde_json::json!({"error": "notice_not_found"})), "notice_not_found");
+        assert!(comment_error_text("not_ready").contains("준비"));
         assert_eq!(error_code(403, &serde_json::json!({"error": "bad_request"})), "bad_request");
     }
 
